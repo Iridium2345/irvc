@@ -103,6 +103,49 @@ fn vulkan_generator_parity() -> Result<()> {
 
 #[test]
 #[ignore = "requires models, golden fixtures and a Vulkan device"]
+fn offline_v3_vulkan_golden_b1() -> Result<()> {
+    let p = Params::from_file(&fixtures_dir().join("params.json"))?;
+    let model = model_dir();
+    if !model.join("linxi.onnx").is_file()
+        || !share_dir().join("rmvpe.onnx").is_file()
+        || !share_dir().join("vec-768-layer-12.onnx").is_file()
+    {
+        eprintln!("skip: models missing");
+        return Ok(());
+    }
+    let vk = VulkanBackend::new()?;
+    eprintln!("vulkan device: {}", vk.device_name()?);
+    let (sr, input) = wav::read_wav(&fixtures_dir().join("test_input.wav"))?;
+    let (gsr, golden) = wav::read_wav(&fixtures_dir().join("linxi_onnx_test.wav"))?;
+    let pipe = OfflinePipeline::load(&model, &share_dir(), &fixtures_dir(), p)?;
+    let backends = StageBackends {
+        features: &vk,
+        f0: &vk,
+        generator: &vk,
+    };
+    let t = std::time::Instant::now();
+    let res = pipe.convert(&backends, sr, &input)?;
+    eprintln!(
+        "vulkan convert {:.1}ms rtf={:.3} stages={:?}",
+        t.elapsed().as_secs_f64() * 1000.0,
+        res.metrics.rtf,
+        res.metrics.stage_ms
+    );
+    assert_eq!(res.sample_rate, gsr);
+    assert_eq!(res.samples.len(), golden.len(), "output length must match");
+    let mad = max_abs_diff(&golden, &res.samples);
+    let snr = snr_db(&golden, &res.samples);
+    let pr = pearson_r(&golden, &res.samples);
+    eprintln!("vulkan offline B1: max_abs_diff={mad:.6} snr_db={snr:.2} pearson_r={pr:.6}");
+    assert!(
+        mad < 0.05 && snr >= 20.0 && pr >= 0.98,
+        "vulkan B1 failed: max_abs_diff={mad} snr_db={snr} pearson_r={pr}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires models, golden fixtures and a Vulkan device"]
 fn offline_hybrid_golden_b1() -> Result<()> {
     let p = Params::from_file(&fixtures_dir().join("params.json"))?;
     let model = model_dir();

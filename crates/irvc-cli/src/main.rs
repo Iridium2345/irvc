@@ -117,6 +117,11 @@ fn run_convert(args: &[String]) -> Result<i32> {
     let share_dir = a
         .share_dir
         .unwrap_or_else(|| default_dir("IRVC_V2_SHARE_DIR", "../deploy/onnx-e2e"));
+    let choice = match a.backend {
+        Some(s) => BackendChoice::parse(&s)?,
+        None => BackendChoice::Auto,
+    };
+    let vk = open_vulkan(choice)?;
     let params_path = a
         .params
         .unwrap_or_else(|| PathBuf::from("fixtures/golden/params.json"));
@@ -144,15 +149,10 @@ fn run_convert(args: &[String]) -> Result<i32> {
         .parent()
         .map(PathBuf::from)
         .ok_or_else(|| Error::params("cannot derive fixtures dir from params path"))?;
-    let choice = match a.backend {
-        Some(s) => BackendChoice::parse(&s)?,
-        None => BackendChoice::Auto,
-    };
     let (sr, samples) = wav::read_wav(&input)?;
     let t0 = Instant::now();
     let pipeline = OfflinePipeline::load(&model_dir, &share_dir, &fixtures_dir, params)?;
     let cpu = CpuBackend;
-    let vk = open_vulkan(choice)?;
     let (resolved, backends) = resolved_backends(choice, &cpu, vk.as_ref())?;
     let result = pipeline.convert(&backends, sr, &samples)?;
     wav::write_wav_f32(&output, result.sample_rate, &result.samples)?;
