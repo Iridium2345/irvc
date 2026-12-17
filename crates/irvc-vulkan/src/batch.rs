@@ -9,13 +9,36 @@ use irvc_core::{Error, Result};
 use crate::Shader;
 use crate::vk::{MAX_SETS, PUSH_WORDS, VkCtx, verr};
 
-/// One compute dispatch to record.
+/// One compute dispatch expressed independently of its output buffer.
+pub struct Dispatch<'a> {
+    pub shader: Shader,
+    pub groups: [u32; 3],
+    pub ins: [Option<&'a DevTensor>; 4],
+    pub params: &'a [u32],
+}
+
+/// One compute dispatch that allocates its output tensors.
 pub struct Launch<'a> {
     pub shader: Shader,
     pub groups: [u32; 3],
     pub ins: [Option<&'a DevTensor>; 4],
     pub params: &'a [u32],
     pub out_shapes: &'a [Vec<usize>],
+}
+
+/// Grid covering `total` invocations of a 64-wide shader.
+pub(crate) fn grid1(total: usize) -> Result<[u32; 3]> {
+    if total == 0 {
+        return Err(Error::shape("dispatch with zero elements"));
+    }
+    let groups = u32::try_from(total.div_ceil(64)).map_err(|_| Error::shape("grid overflow"))?;
+    Ok([groups, 1, 1])
+}
+
+/// The single output of a dispatch whose shape is known to be one tensor.
+pub(crate) fn one(mut outs: Vec<DevTensor>) -> Result<DevTensor> {
+    outs.pop()
+        .ok_or_else(|| Error::backend("vulkan dispatch returned no output"))
 }
 
 impl VkCtx {
@@ -115,25 +138,22 @@ impl VkCtx {
         Ok(sets[0])
     }
 
-    fn validate_launch(&self, l: &Launch<'_>) -> Result<()> {
-        if l.params.len() > PUSH_WORDS {
+    fn validate_dispatch(&self, d: &Dispatch<'_>) -> Result<()> {
+        if d.params.len() > PUSH_WORDS {
             return Err(Error::backend(format!(
                 "dispatch params {} exceed push constant words {PUSH_WORDS}",
-                l.params.len()
+                d.params.len()
             )));
         }
-        if l.out_shapes.is_empty() || l.out_shapes.len() > 2 {
-            return Err(Error::backend("dispatch expects 1 or 2 output tensors"));
-        }
-        for (d, (g, limit)) in l.groups.iter().zip(self.max_groups.iter()).enumerate() {
+        for (i, (g, limit)) in d.groups.iter().zip(self.max_groups.iter()).enumerate() {
             if *g == 0 || g > limit {
                 return Err(Error::backend(format!(
-                    "dispatch group count {} on dim {d} invalid (limit {limit})",
-                    l.groups[d]
+                    "dispatch group count {} on dim {i} invalid (limit {limit})",
+                    d.groups[i]
                 )));
             }
         }
-        let wg = l.shader.workgroup_size();
+        let wg = d.shader.workgroup_size();
         let invocations = u64::from(wg[0]) * u64::from(wg[1]) * u64::from(wg[2]);
         if invocations > u64::from(self.max_invocations) {
             return Err(Error::backend(format!(
@@ -147,12 +167,24 @@ impl VkCtx {
     /// Record one compute dispatch, allocating its output tensors from the
     /// buffer pool. Output handles own one reference each.
     pub fn launch(&mut self, l: &Launch<'_>) -> Result<Vec<DevTensor>> {
-        self.validate_launch(l)?;
+        if l.out_shapes.is_empty() || l.out_shapes.len() > 2 {
+            return Err(Error::backend("dispatch expects 1 or 2 output tensors"));
+        }
+        self.validate_dispatch(&Dispatch {
+            shader: l.shader,
+            groups: l.groups,
+            ins: l.ins,
+            params: l.params,
+        })?;
         let mut out_ids: Vec<(u64, vk::Buffer, Vec<usize>)> = Vec::new();
+        let mut out_bufs: Vec<vk::Buffer> = Vec::with_capacity(l.out_shapes.len());
         for shape in l.out_shapes {
             let elems: usize = shape.iter().product();
             match self.new_slot(elems) {
-                Ok((id, buf)) => out_ids.push((id, buf.buffer, shape.clone())),
+                Ok((id, buf)) => {
+                    out_ids.push((id, buf.buffer, shape.clone()));
+                    out_bufs.push(buf.buffer);
+                }
                 Err(e) => {
                     for (id, _, _) in out_ids.iter() {
                         self.drop_slot(*id);
@@ -161,7 +193,15 @@ impl VkCtx {
                 }
             }
         }
-        let res = self.record(l, &out_ids);
+        let res = self.record(
+            &Dispatch {
+                shader: l.shader,
+                groups: l.groups,
+                ins: l.ins,
+                params: l.params,
+            },
+            &out_bufs,
+        );
         if let Err(e) = res {
             for (id, _, _) in out_ids.iter() {
                 self.drop_slot(*id);
@@ -174,18 +214,39 @@ impl VkCtx {
             .collect())
     }
 
-    fn record(&mut self, l: &Launch<'_>, out_ids: &[(u64, vk::Buffer, Vec<usize>)]) -> Result<()> {
-        let pipeline = self.pipeline(l.shader)?;
+    /// Record one compute dispatch that writes into an already allocated output
+    /// tensor (multi-dispatch ops such as Concat).
+    pub fn launch_into(&mut self, out: &DevTensor, d: &Dispatch<'_>) -> Result<()> {
+        self.validate_dispatch(d)?;
+        let buf = self.slot(out)?.buf.buffer;
+        self.record(d, &[buf])
+    }
+
+    fn record(&mut self, d: &Dispatch<'_>, out_bufs: &[vk::Buffer]) -> Result<()> {
+        let pipeline = self.pipeline(d.shader)?;
         if self.sets_used >= MAX_SETS {
             self.flush()?;
         }
         self.ensure_batch()?;
+        let set = self.write_descriptors(d, out_bufs)?;
+        self.bind_and_dispatch(pipeline, set, d);
+        self.batch_dispatches += 1;
+        self.stats.dispatches += 1;
+        Ok(())
+    }
+
+    /// Bind the output and input buffers to a fresh descriptor set.
+    fn write_descriptors(
+        &mut self,
+        d: &Dispatch<'_>,
+        out_bufs: &[vk::Buffer],
+    ) -> Result<vk::DescriptorSet> {
         let mut handles = [self.dummy.buffer; 6];
-        handles[0] = out_ids[0].1;
-        if let Some(o) = out_ids.get(1) {
-            handles[1] = o.1;
+        handles[0] = out_bufs[0];
+        if let Some(o) = out_bufs.get(1) {
+            handles[1] = *o;
         }
-        for (i, slot) in l.ins.iter().enumerate() {
+        for (i, slot) in d.ins.iter().enumerate() {
             if let Some(t) = slot {
                 handles[2 + i] = self.slot(t)?.buf.buffer;
             }
@@ -210,8 +271,19 @@ impl VkCtx {
             })
             .collect();
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        Ok(set)
+    }
+
+    /// Insert the inter-dispatch barrier, bind pipeline and descriptor set,
+    /// push the parameters and record the dispatch.
+    fn bind_and_dispatch(
+        &mut self,
+        pipeline: vk::Pipeline,
+        set: vk::DescriptorSet,
+        d: &Dispatch<'_>,
+    ) {
         let mut params = [0u32; PUSH_WORDS];
-        params[..l.params.len()].copy_from_slice(l.params);
+        params[..d.params.len()].copy_from_slice(d.params);
         let bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, params.len() * 4) };
         unsafe {
@@ -248,10 +320,7 @@ impl VkCtx {
                 bytes,
             );
             self.device
-                .cmd_dispatch(self.cmd, l.groups[0], l.groups[1], l.groups[2]);
+                .cmd_dispatch(self.cmd, d.groups[0], d.groups[1], d.groups[2]);
         }
-        self.batch_dispatches += 1;
-        self.stats.dispatches += 1;
-        Ok(())
     }
 }

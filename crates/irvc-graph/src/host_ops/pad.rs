@@ -2,6 +2,8 @@
 
 use irvc_core::{Error, Result, Tensor, TensorData, strides};
 
+use super::plan::pad_shape;
+
 /// Source/destination copy box for one constant-mode pad.
 struct PadBox {
     src_lo: Vec<usize>,
@@ -79,27 +81,7 @@ fn pad_typed<T: Copy>(
 }
 
 pub fn pad(t: &Tensor, pads: &[i64], mode: &str, value: f32) -> Result<Tensor> {
-    if mode != "constant" {
-        return Err(Error::unsupported(&format!("Pad mode {mode}")));
-    }
-    let rank = t.rank();
-    if pads.len() != 2 * rank {
-        return Err(Error::shape(format!(
-            "pad: pads len {} != 2*rank {rank}",
-            pads.len()
-        )));
-    }
-    let mut out_shape: Vec<usize> = Vec::with_capacity(rank);
-    for d in 0..rank {
-        let dim = t.shape[d] as i64 + pads[d] + pads[rank + d];
-        if dim <= 0 {
-            return Err(Error::shape(format!(
-                "pad: axis {d} output dim {dim} <= 0 (shape {:?}, pads {pads:?})",
-                t.shape
-            )));
-        }
-        out_shape.push(dim as usize);
-    }
+    let out_shape = pad_shape(&t.shape, pads, mode)?;
     macro_rules! do_pad {
         ($variant:ident, $fill:expr) => {{
             let TensorData::$variant(src) = &t.data else {

@@ -2,6 +2,7 @@
 
 pub mod attrs;
 pub mod device;
+mod device_data;
 pub mod exec;
 pub mod host_ops;
 pub mod host_tensor;
@@ -273,8 +274,8 @@ impl Graph {
         let Run { env, dc, rng } = run;
         if let Some(d) = dc.as_mut() {
             let srcs = resolve_srcs(node, env, feeds, &self.initializers)?;
-            if device::can_run_dev(ctx, &srcs) {
-                return device::exec_dev(ctx, d, &srcs);
+            if let Some(plan) = device::plan_node(ctx, &srcs) {
+                return device::exec_dev(ctx, d, &srcs, plan);
             }
         }
         let dev = dc.as_ref().map(|c| c.dev);

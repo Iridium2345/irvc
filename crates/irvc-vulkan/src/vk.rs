@@ -28,7 +28,9 @@ pub(crate) struct Slot {
     pub refs: u32,
 }
 
-/// Observability counters for the residency/pooling behaviour.
+/// Observability counters for the residency/pooling behaviour. `uploads` counts
+/// every host-to-device slot write, including the `u32` index slots uploaded by
+/// `Gather`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VkStats {
     pub uploads: u64,
@@ -130,6 +132,11 @@ pub(crate) fn shader_spv(shader: Shader) -> &'static [u8] {
         Shader::Gemm => include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
         Shader::Resize => include_bytes!(concat!(env!("OUT_DIR"), "/resize.spv")),
         Shader::Gru => include_bytes!(concat!(env!("OUT_DIR"), "/gru.spv")),
+        Shader::Pad => include_bytes!(concat!(env!("OUT_DIR"), "/pad.spv")),
+        Shader::Slice => include_bytes!(concat!(env!("OUT_DIR"), "/slice.spv")),
+        Shader::Transpose => include_bytes!(concat!(env!("OUT_DIR"), "/transpose.spv")),
+        Shader::Copy => include_bytes!(concat!(env!("OUT_DIR"), "/copy.spv")),
+        Shader::Gather => include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv")),
     }
 }
 
@@ -426,6 +433,21 @@ impl VkCtx {
         }
         self.stats.uploads += 1;
         Ok(self.handle(id, t.shape.clone()))
+    }
+
+    /// Upload `words` into a device slot, one `u32` word per slot element.
+    ///
+    /// Invariant: a word slot holds raw integers, never floats, so it may only
+    /// be bound to a shader's integer-index binding; `download` on such a slot
+    /// would reinterpret words as `f32`. Gather indices use this slot and their
+    /// handle is released right after the dispatch is recorded.
+    pub(crate) fn upload_words(&mut self, words: &[u32]) -> Result<DevTensor> {
+        let (id, buf) = self.new_slot(words.len())?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, buf.mapped, words.len() * 4);
+        }
+        self.stats.uploads += 1;
+        Ok(self.handle(id, vec![words.len()]))
     }
 
     /// Copy a device tensor to host memory. Flushes the open batch first so the

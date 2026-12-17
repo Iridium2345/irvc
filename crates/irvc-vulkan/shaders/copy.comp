@@ -1,0 +1,17 @@
+#version 450
+// Block copy into an existing output buffer (one dispatch per Concat input):
+// destination = dst_base + (idx / block) * dst_stride + (idx % block).
+// p: [n, block, dst_stride, dst_base]
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float a[]; };
+layout(push_constant) uniform Params { uint p[32]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint n = p[0];
+    if (idx >= n) return;
+    uint block = p[1];
+    uint dst = p[3] + (idx / block) * p[2] + (idx % block);
+    o[dst] = a[idx];
+}

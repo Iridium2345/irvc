@@ -1,33 +1,8 @@
 //! Host `Transpose`: direct row-major copy without an index table.
 
-use irvc_core::{Error, Result, Tensor, TensorData, strides};
+use irvc_core::{Result, Tensor, TensorData, strides};
 
-use super::norm_axis;
-
-fn check_perm(perm: Option<&[i64]>, rank: usize) -> Result<Vec<usize>> {
-    let perm: Vec<usize> = match perm {
-        Some(p) => p
-            .iter()
-            .map(|&v| norm_axis(v, rank))
-            .collect::<Result<Vec<_>>>()?,
-        None => (0..rank).rev().collect(),
-    };
-    if perm.len() != rank {
-        return Err(Error::shape(format!(
-            "transpose: perm {perm:?} rank != {rank}"
-        )));
-    }
-    let mut seen = vec![false; rank];
-    for &p in &perm {
-        if seen[p] {
-            return Err(Error::shape(format!(
-                "transpose: duplicated dim in perm {perm:?}"
-            )));
-        }
-        seen[p] = true;
-    }
-    Ok(perm)
-}
+use super::plan::transpose_perm;
 
 /// Copy `src` into `out_shape` reading with per-output-dim source strides
 /// `pst`; the output is written sequentially and contiguous runs are copied
@@ -77,7 +52,7 @@ fn transpose_typed<T: Copy>(src: &[T], out_shape: &[usize], pst: &[usize]) -> Ve
 
 pub fn transpose(t: &Tensor, perm: Option<&[i64]>) -> Result<Tensor> {
     let rank = t.rank();
-    let perm = check_perm(perm, rank)?;
+    let perm = transpose_perm(perm, rank)?;
     let out_shape: Vec<usize> = perm.iter().map(|&p| t.shape[p]).collect();
     let in_strides = strides(&t.shape);
     let pst: Vec<usize> = perm.iter().map(|&p| in_strides[p]).collect();

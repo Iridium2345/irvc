@@ -16,6 +16,11 @@ const SHADERS: &[&str] = &[
     "gemm",
     "resize",
     "gru",
+    "pad",
+    "slice",
+    "transpose",
+    "copy",
+    "gather",
 ];
 
 fn main() {

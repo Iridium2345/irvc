@@ -6,6 +6,8 @@
 
 pub mod batch;
 pub mod ops_conv;
+pub mod ops_data;
+pub mod ops_join;
 pub mod ops_math;
 pub mod ops_net;
 pub mod vk;
@@ -14,8 +16,8 @@ use std::sync::Mutex;
 
 use irvc_backend::{
     Backend, BackendKind, BinaryOp, ConvAttr, ConvTransposeAttr, DevGruOutput, DevTensor,
-    DeviceExec, GemmAttr, GruAttr, GruOutput, LayerNormAttr, PoolAttr, ReduceOp, ResizeAttr,
-    UnaryOp,
+    DeviceExec, GemmAttr, GruAttr, GruOutput, LayerNormAttr, PadSpec, PoolAttr, ReduceOp,
+    ResizeAttr, SliceSpec, UnaryOp,
 };
 use irvc_core::{Error, Result, Tensor};
 
@@ -36,6 +38,11 @@ pub enum Shader {
     Gemm,
     Resize,
     Gru,
+    Pad,
+    Slice,
+    Transpose,
+    Copy,
+    Gather,
 }
 
 impl Shader {
@@ -236,6 +243,32 @@ impl DeviceExec for VulkanBackend {
 
     fn resize(&self, x: &DevTensor, scales: &[f32], attr: &ResizeAttr) -> Result<DevTensor> {
         self.with_ctx(|c| ops_math::resize_op(c, x, scales, attr))
+    }
+
+    fn pad(&self, x: &DevTensor, spec: &PadSpec) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_data::pad_op(c, x, spec))
+    }
+
+    fn slice(&self, x: &DevTensor, spec: &SliceSpec) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_data::slice_op(c, x, spec))
+    }
+
+    fn transpose(&self, x: &DevTensor, perm: &[usize]) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_data::transpose_op(c, x, perm))
+    }
+
+    fn concat(&self, inputs: &[&DevTensor], axis: usize) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_join::concat_op(c, inputs, axis))
+    }
+
+    fn gather(
+        &self,
+        data: &DevTensor,
+        indices: &[i64],
+        indices_shape: &[usize],
+        axis: usize,
+    ) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_join::gather_op(c, data, indices, indices_shape, axis))
     }
 }
 

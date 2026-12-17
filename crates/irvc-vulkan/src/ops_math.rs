@@ -5,23 +5,10 @@ use irvc_backend::{BinaryOp, DevTensor, LayerNormAttr, PoolAttr, ReduceOp, Resiz
 use irvc_core::{Error, Result, broadcast_shape, broadcast_strides, strides};
 
 use crate::Shader;
-use crate::batch::Launch;
+use crate::batch::{Launch, grid1, one};
 use crate::vk::VkCtx;
 
-const MAX_RANK: usize = 6;
-
-fn grid1(total: usize) -> Result<[u32; 3]> {
-    if total == 0 {
-        return Err(Error::shape("dispatch with zero elements"));
-    }
-    let groups = u32::try_from(total.div_ceil(64)).map_err(|_| Error::shape("grid overflow"))?;
-    Ok([groups, 1, 1])
-}
-
-fn one(mut outs: Vec<DevTensor>) -> Result<DevTensor> {
-    outs.pop()
-        .ok_or_else(|| Error::backend("vulkan dispatch returned no output"))
-}
+const MAX_RANK: usize = irvc_backend::DEVICE_MAX_RANK;
 
 pub(crate) fn unary_op(ctx: &mut VkCtx, op: UnaryOp, x: &DevTensor) -> Result<DevTensor> {
     let (code, alpha): (u32, f32) = match op {

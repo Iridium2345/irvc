@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use irvc_backend::{DevTensor, DeviceExec, UnaryOp};
 use irvc_core::{DType, Error, Result, Tensor};
 
+use crate::device_data;
 use crate::exec::ExecCtx;
 use crate::host_ops;
 use crate::opspec;
@@ -42,6 +43,15 @@ impl Src<'_> {
             Self::Env(_, Val::Host(t)) => Some(t),
             Self::Env(_, Val::Dev(_)) => None,
             Self::Feed(_, t) | Self::Init(_, t) => Some(t),
+        }
+    }
+
+    /// Logical shape of the value, host- or device-resident.
+    pub(crate) fn shape(&self) -> Option<&[usize]> {
+        match self {
+            Self::Env(_, Val::Host(t)) => Some(&t.shape),
+            Self::Env(_, Val::Dev(d)) => Some(&d.shape),
+            Self::Feed(_, t) | Self::Init(_, t) => Some(&t.shape),
         }
     }
 }
@@ -116,7 +126,7 @@ impl<'a> DevCtx<'a> {
         }
     }
 
-    fn req<'b>(
+    pub(crate) fn req<'b>(
         &'b self,
         srcs: &'b [Option<Src<'_>>],
         i: usize,
@@ -146,12 +156,29 @@ impl<'a> DevCtx<'a> {
     }
 }
 
-fn is_f32(s: Option<&Option<Src<'_>>>) -> bool {
+/// Whether the source at `s` holds F32 data (device handles are F32).
+pub(crate) fn is_f32(s: Option<&Option<Src<'_>>>) -> bool {
     matches!(s, Some(Some(src)) if src.dtype() == DType::F32)
 }
 
 fn is_dev(s: Option<&Option<Src<'_>>>) -> bool {
     matches!(s, Some(Some(Src::Env(_, Val::Dev(_)))))
+}
+
+/// Placement decision for one node on the device path.
+pub(crate) enum DevPlan {
+    /// A kernel from the device op table.
+    Kernel,
+    /// A data-movement op with its validated plan.
+    Data(device_data::DataPlan),
+}
+
+/// Placement decision for a node: `None` keeps the node on the host path.
+pub(crate) fn plan_node(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> Option<DevPlan> {
+    if let Some(p) = device_data::plan(ctx, srcs) {
+        return Some(DevPlan::Data(p));
+    }
+    can_run_dev(ctx, srcs).then_some(DevPlan::Kernel)
 }
 
 /// Whether the node can run on the device with the given inputs.
@@ -187,14 +214,18 @@ pub(crate) fn can_run_dev(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> bool {
     }
 }
 
-/// Execute a device-capable node; returns the node outputs in device memory
+/// Execute a device-planned node; returns the node outputs in device memory
 /// (except `Shape`/`Cast`-like metadata results, which are host tensors).
 pub(crate) fn exec_dev(
     ctx: &ExecCtx<'_>,
     dc: &mut DevCtx<'_>,
     srcs: &[Option<Src<'_>>],
+    plan: DevPlan,
 ) -> Result<Vec<Val>> {
     let op = ctx.op_type;
+    if let DevPlan::Data(p) = &plan {
+        return device_data::exec(ctx, dc, srcs, p);
+    }
     if op == "Identity" {
         let x = dc.req(srcs, 0, op, ctx.name)?;
         let out = dc.dev.view(x, x.shape.clone())?;

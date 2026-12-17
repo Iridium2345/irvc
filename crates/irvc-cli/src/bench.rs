@@ -197,6 +197,27 @@ impl DeviceExec for CountingDev<'_> {
         self.elems(&out, 1);
         Ok(out)
     }
+    fn pad(&self, x: &DevTensor, spec: &irvc_backend::PadSpec) -> Result<DevTensor> {
+        self.inner.pad(x, spec)
+    }
+    fn slice(&self, x: &DevTensor, spec: &irvc_backend::SliceSpec) -> Result<DevTensor> {
+        self.inner.slice(x, spec)
+    }
+    fn transpose(&self, x: &DevTensor, perm: &[usize]) -> Result<DevTensor> {
+        self.inner.transpose(x, perm)
+    }
+    fn concat(&self, inputs: &[&DevTensor], axis: usize) -> Result<DevTensor> {
+        self.inner.concat(inputs, axis)
+    }
+    fn gather(
+        &self,
+        data: &DevTensor,
+        indices: &[i64],
+        indices_shape: &[usize],
+        axis: usize,
+    ) -> Result<DevTensor> {
+        self.inner.gather(data, indices, indices_shape, axis)
+    }
 }
 
 impl<'a> Counting<'a> {

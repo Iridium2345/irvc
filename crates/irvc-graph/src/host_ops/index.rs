@@ -2,6 +2,7 @@
 
 use irvc_core::{Error, Result, Tensor, TensorData, strides};
 
+use super::plan::{ConcatPlan, concat_plan, gather_indices, gather_plan, slice_ranges};
 use super::{index_offsets, norm_axis, remap};
 
 pub fn slice(
@@ -11,115 +12,43 @@ pub fn slice(
     axes: &[i64],
     steps: &[i64],
 ) -> Result<Tensor> {
+    let sr = slice_ranges(&t.shape, starts, ends, axes, steps)?;
     let rank = t.rank();
-    if starts.len() != ends.len() {
-        return Err(Error::shape("slice: starts/ends length mismatch"));
-    }
-    let axes: Vec<usize> = if axes.is_empty() {
-        (0..starts.len() as i64)
-            .map(|i| norm_axis(i, rank))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        axes.iter()
-            .map(|&a| norm_axis(a, rank))
-            .collect::<Result<Vec<_>>>()?
-    };
-    if axes.len() != starts.len() {
-        return Err(Error::shape("slice: axes length mismatch"));
-    }
-    let mut ranges: Vec<Vec<usize>> = (0..rank).map(|d| (0..t.shape[d]).collect()).collect();
-    for i in 0..starts.len() {
-        let ax = axes[i];
-        let dim = t.shape[ax] as i64;
-        let step = steps.get(i).copied().unwrap_or(1);
-        if step == 0 {
-            return Err(Error::shape("slice: step 0"));
-        }
-        if dim == 0 {
-            ranges[ax].clear();
-            continue;
-        }
-        let mut s = starts[i];
-        let mut e = ends[i];
-        if s < 0 {
-            s += dim;
-        }
-        if e < 0 {
-            e += dim;
-        }
-        let (s, e) = if step > 0 {
-            (s.clamp(0, dim), e.clamp(0, dim))
-        } else {
-            (s.clamp(0, dim - 1), e.clamp(-1, dim - 1))
-        };
-        let mut r = Vec::new();
-        let mut v = s;
-        while if step > 0 { v < e } else { v > e } {
-            r.push(v as usize);
-            v += step;
-        }
-        ranges[ax] = r;
-    }
-    let out_shape: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
     let in_strides = strides(&t.shape);
-    let total: usize = out_shape.iter().product();
+    let total: usize = sr.out_shape.iter().product();
     let mut map: Vec<usize> = Vec::with_capacity(total);
     let mut out_idx = vec![0usize; rank];
     for _ in 0..total {
         let mut off = 0usize;
         for d in 0..rank {
-            off += ranges[d][out_idx[d]] * in_strides[d];
+            off += sr.ranges[d][out_idx[d]] * in_strides[d];
         }
         map.push(off);
         for d in (0..rank).rev() {
             out_idx[d] += 1;
-            if out_idx[d] < out_shape[d] {
+            if out_idx[d] < sr.out_shape[d] {
                 break;
             }
             out_idx[d] = 0;
         }
     }
-    remap(t, out_shape, &map)
+    remap(t, sr.out_shape, &map)
 }
 
 pub fn concat(inputs: &[&Tensor], axis: i64) -> Result<Tensor> {
-    if inputs.is_empty() {
-        return Err(Error::shape("concat: no inputs"));
-    }
-    let rank = inputs[0].rank();
-    let ax = norm_axis(axis, rank)?;
-    let mut out_shape = inputs[0].shape.clone();
-    let mut depths = Vec::with_capacity(inputs.len());
-    let mut out_depth = 0usize;
-    let outer: usize = inputs[0].shape[..ax].iter().product();
-    let inner: usize = inputs[0].shape[ax + 1..].iter().product();
-    for t in inputs {
-        if t.rank() != rank {
-            return Err(Error::shape("concat: rank mismatch"));
-        }
-        for d in 0..rank {
-            if d != ax && t.shape[d] != inputs[0].shape[d] {
-                return Err(Error::shape(format!("concat: dim {d} mismatch")));
-            }
-        }
-        depths.push(t.shape[ax]);
-        out_depth += t.shape[ax];
-    }
-    out_shape[ax] = out_depth;
-    let total = outer * out_depth * inner;
-    let data = concat_data(inputs, &depths, (outer, out_depth, inner), total)?;
+    let shapes: Vec<&[usize]> = inputs.iter().map(|t| &t.shape[..]).collect();
+    let plan = concat_plan(&shapes, axis)?;
+    let total = plan.outer * plan.out_shape[plan.axis] * plan.inner;
+    let data = concat_data(inputs, &plan, total)?;
     Ok(Tensor {
-        shape: out_shape,
+        shape: plan.out_shape,
         data,
     })
 }
 
-fn concat_data(
-    inputs: &[&Tensor],
-    depths: &[usize],
-    (outer, out_depth, inner): (usize, usize, usize),
-    total: usize,
-) -> Result<TensorData> {
+fn concat_data(inputs: &[&Tensor], plan: &ConcatPlan, total: usize) -> Result<TensorData> {
+    let (outer, inner) = (plan.outer, plan.inner);
+    let out_depth = plan.out_shape[plan.axis];
     macro_rules! do_concat {
         ($variant:ident, $zero:expr) => {{
             let mut out = vec![$zero; total];
@@ -128,7 +57,7 @@ fn concat_data(
                 let TensorData::$variant(v) = &t.data else {
                     return Err(Error::shape("concat: dtype mismatch"));
                 };
-                let depth = depths[ti];
+                let depth = plan.depths[ti];
                 for o in 0..outer {
                     let s = o * depth * inner;
                     let d = (o * out_depth + offset) * inner;
@@ -149,35 +78,22 @@ fn concat_data(
 }
 
 pub fn gather(data: &Tensor, indices: &Tensor, axis: i64) -> Result<Tensor> {
-    let rank = data.rank();
-    let ax = norm_axis(axis, rank)?;
     let idx = indices.to_i64_vec()?;
-    let dim = data.shape[ax] as i64;
-    let mut out_shape = data.shape[..ax].to_vec();
-    out_shape.extend_from_slice(&indices.shape);
-    out_shape.extend_from_slice(&data.shape[ax + 1..]);
+    let plan = gather_plan(&data.shape, &indices.shape, axis)?;
+    let checked = gather_indices(&idx, plan.dim)?;
     let d_strides = strides(&data.shape);
-    let pre_offsets = index_offsets(&data.shape[..ax], &d_strides[..ax]);
-    let post_offsets = index_offsets(&data.shape[ax + 1..], &d_strides[ax + 1..]);
-    let mut map = Vec::with_capacity(pre_offsets.len() * idx.len() * post_offsets.len());
+    let pre_offsets = index_offsets(&data.shape[..plan.axis], &d_strides[..plan.axis]);
+    let post_offsets = index_offsets(&data.shape[plan.axis + 1..], &d_strides[plan.axis + 1..]);
+    let mut map = Vec::with_capacity(plan.outer * checked.len() * plan.inner);
     for &po in &pre_offsets {
-        for &ii in &idx {
-            let mut a = ii;
-            if a < 0 {
-                a += dim;
-            }
-            if a < 0 || a >= dim {
-                return Err(Error::shape(format!(
-                    "gather: index {ii} out of range for dim {dim}"
-                )));
-            }
-            let base = po + a as usize * d_strides[ax];
+        for &a in &checked {
+            let base = po + a * d_strides[plan.axis];
             for &qo in &post_offsets {
                 map.push(base + qo);
             }
         }
     }
-    remap(data, out_shape, &map)
+    remap(data, plan.out_shape, &map)
 }
 
 fn take_range(t: &Tensor, ax: usize, start: i64, len: i64) -> Result<Tensor> {

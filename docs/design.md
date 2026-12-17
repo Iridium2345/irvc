@@ -35,7 +35,8 @@ WAV (tgt_sr)
 - `irvc-graph` 从 `.onnx` 读入节点图与 initializer，按拓扑顺序执行节点。
 - 张量有放置位置：`Host` 或 `Device(Vulkan)`。节点按算子表选择执行设备：
   - 重计算算子：只在目标后端的设备执行（`cpu` 时 Host；`vulkan`/`hybrid` 时 Device）；
-  - 元数据/形状类算子（Shape/Gather/Reshape/Transpose/Slice/Concat/Unsqueeze/Split/Range/Where/Cast/ConstantOfShape/Equal/Less/Greater/Mod 等，张量小）：宿主执行，需要时下载/上传；
+  - 数据搬运算子（Pad 的 constant 模式 / Slice / Transpose / Concat / Gather）：输入数据为 F32、rank ≤ `DEVICE_MAX_RANK`（6）、输出元素数 > 0 且参数可在宿主取得时在设备执行，否则交宿主实现；两条路径共享 `host_ops/plan.rs` 的形状计划与校验，结果逐位一致；
+  - 元数据/形状类算子（Shape/Reshape/Unsqueeze/Squeeze/Cast/Where/比较/Expand/ConstantOfShape/CumSum/ScatterND/Range/Split/BatchNormalization 等，张量小）：宿主执行，需要时下载/上传；`Shape`/`Reshape`/`Unsqueeze`/`Squeeze` 与同 dtype 的 `Cast` 在设备张量上只换形状并保留缓冲；
   - 节点需要的张量不在目标位置时自动搬运（显式 copy，不改变数值）。
 - 每个图的输出回宿主供管线使用。
 - 后端 trait 覆盖图里出现的重计算算子：`conv`（1D/2D）、`conv_transpose`（1D/2D）、`matmul`、`gemm`、`layer_norm`、`softmax`、`instance_norm`、`batch_norm`（折叠进 Conv 由图优化器预折叠，见下）、`average_pool`、`gru`、`resize`、以及逐元素/广播族：`add/sub/mul/div/neg/exp/pow/sqrt/erf/tanh/sigmoid/relu/leaky_relu/sin`、`pad/concat/slice/transpose/reshape/unsqueeze/gather/cast/scatter_nd/cumsum/random_uniform/random_normal_like`。
@@ -51,9 +52,9 @@ WAV (tgt_sr)
   - gru：`gru.rs` + `gru/step.rs` 把 `X W^T + b` 组织为一次稠密乘积（layout 1 先按 (t,batch) 重排输入行），时间递推的 `R · h` 走 `simd::gemv`（AVX-512/AVX2/标量三层，按行主序一次特性分派）；`linear_before_reset=false` 时为 `R_h · (r⊙h)` 单独一次 GEMV。
   - average_pool：`norm.rs` 的 `pool2x2` 快路径（kh=kw=sh=sw=2、pads 全 0，常数除数 4）与 `pool_general`（按 oh 预判有效输入行，分母只计有效元素）。
   - 2D ConvTranspose、LayerNorm、Softmax、元素级、resize：保持原直接实现。
-- Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant（≤32 个 u32）传形状参数；conv / convtranspose / gemm 为共享内存分块隐式 GEMM（每工作组 64 通道 × 64 空间位置，16×16 线程，每线程 4×4 寄存器块，TK=16，共享缓存 65 步长填充）；matmul 与 gemm 共用同一个批量 GEMM shader；其余 shader（逐元素/norm/池化/resize/gru）仍为 1-D 线程映射。
-- Vulkan 缓冲与同步：设备张量句柄带 owner/id/shape 与引用计数；缓冲来自最适配池（批量刷新后回收复用）；管线按 shader 缓存并共享一个 `vk::PipelineCache`；同一批内多派发录进一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（64 个描述符集或批内溢出）时提交并等待栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。
-- 图内放置：后端实现 `DeviceExec` 时，图执行器把重计算算子的输入/输出留在设备上（图输入/每 run 临时上传一次、initializer 跨 run 缓存、图输出一次性下载），宿主算子边界按需显式搬运；`Identity`/`Shape`/`Cast`/`Reshape`/`Unsqueeze`/`Squeeze` 在设备张量上用视图句柄完成，不搬运数据。
+- Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant（≤32 个 u32）传形状参数；conv / convtranspose / gemm 为共享内存分块隐式 GEMM（每工作组 64 通道 × 64 空间位置，16×16 线程，每线程 4×4 寄存器块，TK=16，共享缓存 65 步长填充）；pad/slice/transpose/copy/gather 是 1-D 数据搬运算符（pad/slice/transpose 限 rank ≤ 6，逐维形状、步长与偏移进 push constant；copy 负责 Concat 的逐输入块写入；gather 按 u32 词索引缓冲定位）；matmul 与 gemm 共用同一个批量 GEMM shader；其余 shader（逐元素/norm/池化/resize/gru）为 1-D 线程映射。
+- Vulkan 缓冲与同步：设备张量句柄带 owner/id/shape 与引用计数；缓冲来自最适配池（批量刷新后回收复用）；管线按 shader 缓存并共享一个 `vk::PipelineCache`；同一批内多派发录进一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（64 个描述符集或批内溢出）时提交并等待栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。`Concat` 先分配输出槽再用 copy shader 逐输入写入同一缓冲（`launch_into`）；`Gather` 把归一化索引以 u32 词写入普通设备槽（每槽元素 4 字节，只由 gather shader 读取，随句柄释放）；`VkStats::uploads` 计入这些索引槽写入。
+- 图内放置：后端实现 `DeviceExec` 时，图执行器把重计算算子与数据搬运算子的输入/输出留在设备上（图输入/每 run 临时上传一次、initializer 跨 run 缓存、图输出一次性下载），宿主算子边界按需显式搬运；`Identity`/`Shape`/`Cast`/`Reshape`/`Unsqueeze`/`Squeeze` 在设备张量上用视图句柄完成，不搬运数据。
 - 阶段并行：`hybrid` 下 ContentVec 与 RMVPE 用两线程并行（输入互不依赖），Generator 用 Vulkan 执行。
 
 ## 模块与内部数据
@@ -62,10 +63,10 @@ WAV (tgt_sr)
 |---|---|
 | `irvc-core` | `DType`、`Tensor`（shape + Vec<数据>，`Host` 放置）、`Error` |
 | `irvc-onnx` | 最小 protobuf wire 解析 → `ModelProto/GraphProto/NodeProto/TensorProto/AttributeProto`；initializer 加载为 `Tensor`；不依赖外部 protobuf 库 |
-| `irvc-backend` | `Backend` trait（算子签名、`device_exec()` 默认 `None`）、`DeviceExec` trait + `DevTensor` 句柄、`BackendKind` |
+| `irvc-backend` | `Backend` trait（算子签名、`device_exec()` 默认 `None`）、`DeviceExec` trait（18 个设备算子）+ `DevTensor` 句柄 + `PadSpec`/`SliceSpec`、`DEVICE_MAX_RANK`、`BackendKind` |
 | `irvc-cpu` | `CpuBackend`：AVX-512/AVX2/标量 kernel + 线程池 |
-| `irvc-vulkan` | `VulkanBackend`：ash 绑定、SPIR-V shader（12 个）、设备张量槽表 + 引用计数、缓冲池、管线/描述符池缓存、批量命令缓冲、`VkStats`、`Backend` 宿主包装 + `DeviceExec` 设备路径 |
-| `irvc-graph` | `Graph::from_onnx`、`Graph::run(feeds, backend)`；宿主算子实现；张量放置（`Host`/`Device`，`device.rs`：来源解析/路由/权重缓存/显式搬运）；BN 折叠 |
+| `irvc-vulkan` | `VulkanBackend`：ash 绑定、SPIR-V shader（17 个）、设备张量槽表 + 引用计数、缓冲池、管线/描述符池缓存、批量命令缓冲、`VkStats`、`Backend` 宿主包装 + `DeviceExec` 设备路径 |
+| `irvc-graph` | `Graph::from_onnx`、`Graph::run(feeds, backend)`；宿主算子实现；张量放置（`Host`/`Device`，`device.rs`：来源解析/路由/权重缓存/显式搬运，`device_data.rs`：数据搬运算子的设备计划与执行，`host_ops/plan.rs`：宿主与设备共用的形状计划与校验）；BN 折叠 |
 | `irvc-pipeline` | 音频（WAV 读写、重采样、反射填充、DC 阻断）、ContentVec/RMVPE/Generator 阶段封装、mel、F0 解码、中值滤波、Faiss IVFFlat 读取与检索、RMS/峰值后处理、参数与模型元数据读取 |
 | `irvc-cli` | `irvc-v2` 二进制：`convert`、`bench` |
 

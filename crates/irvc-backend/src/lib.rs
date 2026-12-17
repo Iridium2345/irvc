@@ -12,6 +12,10 @@ pub use device::{DevGruOutput, DevTensor, DeviceExec};
 
 use irvc_core::{Result, Tensor};
 
+/// Largest tensor rank a backend addresses through per-dimension kernel
+/// arguments; higher ranks stay on the host implementation.
+pub const DEVICE_MAX_RANK: usize = 6;
+
 /// Which compute backend a stage runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
@@ -107,6 +111,25 @@ pub struct ResizeAttr {
     pub mode: String,
     pub coordinate_transformation_mode: String,
     pub nearest_mode: String,
+}
+
+/// Constant-mode `Pad` plan: output shape plus the pads of every axis in
+/// source order (`pads[0..rank]` before the data, `pads[rank..2*rank]` after).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadSpec {
+    pub out_shape: Vec<usize>,
+    pub pads: Vec<i64>,
+    pub fill: f32,
+}
+
+/// Resolved `Slice` plan: one `starts`/`steps` entry per output dim. `starts[d]`
+/// is the source index of output coordinate 0 and `steps[d]` the signed stride
+/// between consecutive output coordinates (non-sliced dims use `0` and `1`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliceSpec {
+    pub out_shape: Vec<usize>,
+    pub starts: Vec<i64>,
+    pub steps: Vec<i64>,
 }
 
 /// Elementwise unary ops.

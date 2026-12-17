@@ -9,8 +9,8 @@
 use irvc_core::{Result, Tensor};
 
 use crate::{
-    BinaryOp, ConvAttr, ConvTransposeAttr, GemmAttr, GruAttr, LayerNormAttr, PoolAttr, ReduceOp,
-    ResizeAttr, UnaryOp,
+    BinaryOp, ConvAttr, ConvTransposeAttr, GemmAttr, GruAttr, LayerNormAttr, PadSpec, PoolAttr,
+    ReduceOp, ResizeAttr, SliceSpec, UnaryOp,
 };
 
 /// Handle to a tensor resident in a backend's device memory.
@@ -121,4 +121,27 @@ pub trait DeviceExec: Send + Sync {
     ) -> Result<DevTensor>;
 
     fn resize(&self, x: &DevTensor, scales: &[f32], attr: &ResizeAttr) -> Result<DevTensor>;
+
+    /// Constant-mode pad described by `spec`; `spec.out_shape` and `spec.pads`
+    /// match the rank of `x` and every output dim is positive.
+    fn pad(&self, x: &DevTensor, spec: &PadSpec) -> Result<DevTensor>;
+
+    /// Slice described by `spec` (one `starts`/`steps` entry per output dim).
+    fn slice(&self, x: &DevTensor, spec: &SliceSpec) -> Result<DevTensor>;
+
+    /// Permute the axes of `x` by `perm`, a permutation of `0..x.shape.len()`.
+    fn transpose(&self, x: &DevTensor, perm: &[usize]) -> Result<DevTensor>;
+
+    /// Concatenate `inputs` along `axis`, normalized to `0..rank`.
+    fn concat(&self, inputs: &[&DevTensor], axis: usize) -> Result<DevTensor>;
+
+    /// Gather rows along `axis`: `indices` is row-major over `indices_shape`
+    /// and already range-checked against the extent of `axis`.
+    fn gather(
+        &self,
+        data: &DevTensor,
+        indices: &[i64],
+        indices_shape: &[usize],
+        axis: usize,
+    ) -> Result<DevTensor>;
 }
