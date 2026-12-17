@@ -13,7 +13,6 @@ const SHADERS: &[&str] = &[
     "avgpool",
     "conv",
     "convtranspose",
-    "matmul",
     "gemm",
     "resize",
     "gru",

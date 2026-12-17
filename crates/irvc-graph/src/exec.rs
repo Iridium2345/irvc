@@ -1,14 +1,12 @@
 //! Node execution dispatch: host ops, backend kernels and random ops.
 
-use irvc_backend::{
-    Backend, BinaryOp, ConvAttr, ConvTransposeAttr, GemmAttr, GruAttr, LayerNormAttr, PoolAttr,
-    ReduceOp, ResizeAttr, UnaryOp,
-};
+use irvc_backend::{Backend, UnaryOp};
 use irvc_core::{DType, Error, Result, Tensor};
 
 use crate::attrs::AttrMap;
 use crate::host_ops;
 use crate::host_tensor::{self, CmpOp};
+use crate::opspec::{self, binary_from_name, unary_from_name, usizes};
 use crate::rng::Rng;
 
 fn req<'a>(ins: &[Option<&'a Tensor>], i: usize, op: &str, name: &str) -> Result<&'a Tensor> {
@@ -34,42 +32,10 @@ fn ints_arg(ins: &[Option<&Tensor>], i: usize) -> Result<Option<Vec<i64>>> {
     }
 }
 
-fn usizes(v: &[i64]) -> Result<Vec<usize>> {
-    v.iter()
-        .map(|&x| usize::try_from(x).map_err(|_| Error::shape(format!("negative dim {x}"))))
-        .collect()
-}
-
 fn const_tensor(attrs: &AttrMap) -> Result<Option<Tensor>> {
     match attrs.tensor("value") {
         Some(tp) => Ok(Some(tp.to_tensor()?)),
         None => Ok(None),
-    }
-}
-
-fn binary_from_name(op: &str) -> Option<BinaryOp> {
-    match op {
-        "Add" => Some(BinaryOp::Add),
-        "Sub" => Some(BinaryOp::Sub),
-        "Mul" => Some(BinaryOp::Mul),
-        "Div" => Some(BinaryOp::Div),
-        "Pow" => Some(BinaryOp::Pow),
-        "Mod" => Some(BinaryOp::Mod),
-        _ => None,
-    }
-}
-
-fn unary_from_name(op: &str) -> Option<UnaryOp> {
-    match op {
-        "Neg" => Some(UnaryOp::Neg),
-        "Exp" => Some(UnaryOp::Exp),
-        "Sqrt" => Some(UnaryOp::Sqrt),
-        "Erf" => Some(UnaryOp::Erf),
-        "Tanh" => Some(UnaryOp::Tanh),
-        "Sigmoid" => Some(UnaryOp::Sigmoid),
-        "Relu" => Some(UnaryOp::Relu),
-        "Sin" => Some(UnaryOp::Sin),
-        _ => None,
     }
 }
 
@@ -338,12 +304,7 @@ fn exec_edge(
             backend.matmul(req(ins, 0, op, name)?, req(ins, 1, op, name)?)?,
         ]),
         "Gemm" => {
-            let attr = GemmAttr {
-                alpha: attrs.float_or("alpha", 1.0),
-                beta: attrs.float_or("beta", 1.0),
-                trans_a: attrs.int_or("transA", 0) != 0,
-                trans_b: attrs.int_or("transB", 0) != 0,
-            };
+            let attr = opspec::gemm_attr(attrs);
             Ok(vec![backend.gemm(
                 req(ins, 0, op, name)?,
                 req(ins, 1, op, name)?,
@@ -353,26 +314,8 @@ fn exec_edge(
         }
         "AveragePool" => {
             let x = req(ins, 0, op, name)?;
-            let spatial = x.rank() - 2;
-            let kernel_shape = usizes(&attrs.required_ints("kernel_shape", op)?)?;
-            let strides = attrs
-                .ints("strides")
-                .map(|v| usizes(&v))
-                .transpose()?
-                .unwrap_or_else(|| vec![1; spatial]);
-            let pads = attrs
-                .ints("pads")
-                .map(|v| usizes(&v))
-                .transpose()?
-                .unwrap_or_else(|| vec![0; 2 * spatial]);
-            Ok(vec![backend.average_pool(
-                x,
-                &PoolAttr {
-                    kernel_shape,
-                    strides,
-                    pads,
-                },
-            )?])
+            let attr = opspec::pool_attr(attrs, op, x.rank())?;
+            Ok(vec![backend.average_pool(x, &attr)?])
         }
         "GRU" => exec_gru(ctx, ins, ins_names),
         "Resize" => exec_resize(ctx, ins),
@@ -394,43 +337,16 @@ fn exec_edge(
 fn exec_reduce(ctx: &ExecCtx<'_>, ins: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let op = ctx.op_type;
     let x = req(ins, 0, op, ctx.name)?;
-    let axes = match ints_arg(ins, 1)? {
-        Some(v) => Some(v),
-        None => ctx.attrs.ints("axes"),
+    let axes_in = ints_arg(ins, 1)?;
+    let Some((rop, axes)) = opspec::reduce_plan(ctx.attrs, op, x.rank(), axes_in)? else {
+        return Ok(vec![x.clone()]);
     };
     let keepdims = ctx.attrs.int_or("keepdims", 1) != 0;
-    let noop = ctx.attrs.int_or("noop_with_empty_axes", 0) != 0;
-    let rank = x.rank();
-    let axes: Vec<usize> = match axes {
-        Some(v) if !v.is_empty() => {
-            let mut a: Vec<usize> = v
-                .iter()
-                .map(|&ax| host_ops::norm_axis(ax, rank))
-                .collect::<Result<_>>()?;
-            a.sort_unstable();
-            a.dedup();
-            a
-        }
-        _ => {
-            if noop {
-                return Ok(vec![x.clone()]);
-            }
-            (0..rank).collect()
-        }
-    };
-    let rop = if op == "ReduceMean" {
-        ReduceOp::Mean
-    } else {
-        ReduceOp::Sum
-    };
     Ok(vec![ctx.backend.reduce(rop, x, &axes, keepdims)?])
 }
 
 fn exec_layer_norm(ctx: &ExecCtx<'_>, ins: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let attr = LayerNormAttr {
-        axis: ctx.attrs.int_or("axis", -1),
-        eps: ctx.attrs.float_or("epsilon", 1e-5),
-    };
+    let attr = opspec::layer_norm_attr(ctx.attrs);
     let y = ctx.backend.layer_norm(
         req(ins, 0, ctx.op_type, ctx.name)?,
         req(ins, 1, ctx.op_type, ctx.name)?,
@@ -447,37 +363,7 @@ fn exec_conv(ctx: &ExecCtx<'_>, ins: &[Option<&Tensor>]) -> Result<Vec<Tensor>> 
     let x = req(ins, 0, ctx.op_type, ctx.name)?;
     let w = req(ins, 1, ctx.op_type, ctx.name)?;
     let b = opt(ins, 2);
-    let spatial = x.rank() - 2;
-    let kernel_shape = match ctx.attrs.ints("kernel_shape") {
-        Some(v) => usizes(&v)?,
-        None => w.shape[2..].to_vec(),
-    };
-    let strides = ctx
-        .attrs
-        .ints("strides")
-        .map(|v| usizes(&v))
-        .transpose()?
-        .unwrap_or_else(|| vec![1; spatial]);
-    let pads = ctx
-        .attrs
-        .ints("pads")
-        .map(|v| usizes(&v))
-        .transpose()?
-        .unwrap_or_else(|| vec![0; 2 * spatial]);
-    let dilations = ctx
-        .attrs
-        .ints("dilations")
-        .map(|v| usizes(&v))
-        .transpose()?
-        .unwrap_or_else(|| vec![1; spatial]);
-    let group = ctx.attrs.int_or("group", 1) as usize;
-    let attr = ConvAttr {
-        kernel_shape,
-        strides,
-        pads,
-        dilations,
-        group,
-    };
+    let attr = opspec::conv_attr(ctx.attrs, x.rank(), &w.shape)?;
     Ok(vec![ctx.backend.conv(x, w, b, &attr)?])
 }
 
@@ -485,44 +371,7 @@ fn exec_conv_transpose(ctx: &ExecCtx<'_>, ins: &[Option<&Tensor>]) -> Result<Vec
     let x = req(ins, 0, ctx.op_type, ctx.name)?;
     let w = req(ins, 1, ctx.op_type, ctx.name)?;
     let b = opt(ins, 2);
-    let spatial = x.rank() - 2;
-    let kernel_shape = match ctx.attrs.ints("kernel_shape") {
-        Some(v) => usizes(&v)?,
-        None => w.shape[2..].to_vec(),
-    };
-    let strides = ctx
-        .attrs
-        .ints("strides")
-        .map(|v| usizes(&v))
-        .transpose()?
-        .unwrap_or_else(|| vec![1; spatial]);
-    let pads = ctx
-        .attrs
-        .ints("pads")
-        .map(|v| usizes(&v))
-        .transpose()?
-        .unwrap_or_else(|| vec![0; 2 * spatial]);
-    let dilations = ctx
-        .attrs
-        .ints("dilations")
-        .map(|v| usizes(&v))
-        .transpose()?
-        .unwrap_or_else(|| vec![1; spatial]);
-    let output_padding = ctx
-        .attrs
-        .ints("output_padding")
-        .map(|v| usizes(&v))
-        .transpose()?
-        .unwrap_or_else(|| vec![0; spatial]);
-    let group = ctx.attrs.int_or("group", 1) as usize;
-    let attr = ConvTransposeAttr {
-        kernel_shape,
-        strides,
-        pads,
-        dilations,
-        group,
-        output_padding,
-    };
+    let attr = opspec::conv_transpose_attr(ctx.attrs, x.rank(), &w.shape)?;
     Ok(vec![ctx.backend.conv_transpose(x, w, b, &attr)?])
 }
 
@@ -545,19 +394,7 @@ fn exec_gru(
         return Err(Error::unsupported("GRU nonzero initial_h"));
     }
     let _ = ins_names;
-    let attr = GruAttr {
-        hidden_size: ctx
-            .attrs
-            .int("hidden_size")
-            .ok_or_else(|| Error::inference("GRU: missing hidden_size"))?
-            as usize,
-        direction: ctx
-            .attrs
-            .string("direction")
-            .unwrap_or_else(|| "forward".into()),
-        linear_before_reset: ctx.attrs.int_or("linear_before_reset", 0) != 0,
-        layout: ctx.attrs.int_or("layout", 0) as usize,
-    };
+    let attr = opspec::gru_attr(ctx.attrs)?;
     let out = ctx.backend.gru(x, w, r, b, &attr)?;
     let mut v = vec![out.y];
     if ctx.n_outputs > 1 {
@@ -576,16 +413,6 @@ fn exec_resize(ctx: &ExecCtx<'_>, ins: &[Option<&Tensor>]) -> Result<Vec<Tensor>
     let scales_t = scales_t
         .ok_or_else(|| Error::inference(format!("Resize `{}`: missing scales", ctx.name)))?;
     let scales = scales_t.as_f32()?;
-    let attr = ResizeAttr {
-        mode: ctx.attrs.string("mode").unwrap_or_else(|| "nearest".into()),
-        coordinate_transformation_mode: ctx
-            .attrs
-            .string("coordinate_transformation_mode")
-            .unwrap_or_else(|| "half_pixel".into()),
-        nearest_mode: ctx
-            .attrs
-            .string("nearest_mode")
-            .unwrap_or_else(|| "round_prefer_floor".into()),
-    };
+    let attr = opspec::resize_attr(ctx.attrs);
     Ok(vec![ctx.backend.resize(x, scales, &attr)?])
 }

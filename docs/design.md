@@ -48,7 +48,9 @@ WAV (tgt_sr)
   - conv1d：`conv/conv1d.rs` 把输出列拆成整宽内部块（直接在输入上按 dil/stride 取窗，无 im2col）与边缘面板（每 (batch,group) 打包一次的 im2col 行）。
   - conv_transpose1d：`conv/conv_transpose1d.rs` + `conv/deconv_run.rs` 按 `l mod stride` 分解输出相位，抽头权重打包一次、输入零填充一次，逐相位用微瓦片并把结果交织写回输出。
   - 2D Conv/ConvTranspose（RMVPE）、LayerNorm、Softmax、GRU、元素级：保持原直接实现。
-- Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant 传形状参数；工作组分块（tile）；缓冲持久化 + 按节点序号复用（不每节点重建）。
+- Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant（≤32 个 u32）传形状参数；conv / convtranspose / gemm 为共享内存分块隐式 GEMM（每工作组 64 通道 × 64 空间位置，16×16 线程，每线程 4×4 寄存器块，TK=16，共享缓存 65 步长填充）；matmul 与 gemm 共用同一个批量 GEMM shader；其余 shader（逐元素/norm/池化/resize/gru）仍为 1-D 线程映射。
+- Vulkan 缓冲与同步：设备张量句柄带 owner/id/shape 与引用计数；缓冲来自最适配池（批量刷新后回收复用）；管线按 shader 缓存并共享一个 `vk::PipelineCache`；同一批内多派发录进一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（64 个描述符集或批内溢出）时提交并等待栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。
+- 图内放置：后端实现 `DeviceExec` 时，图执行器把重计算算子的输入/输出留在设备上（图输入/每 run 临时上传一次、initializer 跨 run 缓存、图输出一次性下载），宿主算子边界按需显式搬运；`Identity`/`Shape`/`Cast`/`Reshape`/`Unsqueeze`/`Squeeze` 在设备张量上用视图句柄完成，不搬运数据。
 - 阶段并行：`hybrid` 下 ContentVec 与 RMVPE 用两线程并行（输入互不依赖），Generator 用 Vulkan 执行。
 
 ## 模块与内部数据
@@ -57,10 +59,10 @@ WAV (tgt_sr)
 |---|---|
 | `irvc-core` | `DType`、`Tensor`（shape + Vec<数据>，`Host` 放置）、`Error` |
 | `irvc-onnx` | 最小 protobuf wire 解析 → `ModelProto/GraphProto/NodeProto/TensorProto/AttributeProto`；initializer 加载为 `Tensor`；不依赖外部 protobuf 库 |
-| `irvc-backend` | `Backend` trait（算子签名、能力表、设备缓冲抽象）、`Placement`、`BackendKind` |
+| `irvc-backend` | `Backend` trait（算子签名、`device_exec()` 默认 `None`）、`DeviceExec` trait + `DevTensor` 句柄、`BackendKind` |
 | `irvc-cpu` | `CpuBackend`：AVX-512/AVX2/标量 kernel + 线程池 |
-| `irvc-vulkan` | `VulkanBackend`：ash 绑定 + SPIR-V shader + 缓冲区管理 |
-| `irvc-graph` | `Graph::from_onnx`、`Graph::run(inputs, placement)`；宿主算子实现；张量位置搬运；BN 折叠 |
+| `irvc-vulkan` | `VulkanBackend`：ash 绑定、SPIR-V shader（12 个）、设备张量槽表 + 引用计数、缓冲池、管线/描述符池缓存、批量命令缓冲、`VkStats`、`Backend` 宿主包装 + `DeviceExec` 设备路径 |
+| `irvc-graph` | `Graph::from_onnx`、`Graph::run(feeds, backend)`；宿主算子实现；张量放置（`Host`/`Device`，`device.rs`：来源解析/路由/权重缓存/显式搬运）；BN 折叠 |
 | `irvc-pipeline` | 音频（WAV 读写、重采样、反射填充、DC 阻断）、ContentVec/RMVPE/Generator 阶段封装、mel、F0 解码、中值滤波、Faiss IVFFlat 读取与检索、RMS/峰值后处理、参数与模型元数据读取 |
 | `irvc-cli` | `irvc-v2` 二进制：`convert`、`bench` |
 

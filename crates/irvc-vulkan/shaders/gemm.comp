@@ -1,35 +1,128 @@
 #version 450
-layout(local_size_x = 64) in;
+layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) buffer Out { float o[]; };
 layout(set = 0, binding = 2) readonly buffer In0 { float a[]; };
 layout(set = 0, binding = 3) readonly buffer In1 { float b[]; };
 layout(set = 0, binding = 4) readonly buffer In2 { float c[]; };
-layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+layout(push_constant) uniform Params { uint p[32]; };
+
+// Batched GEMM (covers matmul and gemm): 64x64 output tile per workgroup,
+// 16 reduction steps per shared tile, 4x4 register tile per thread.
+const uint TM = 64u;
+const uint TN = 64u;
+const uint TK = 16u;
+
+shared float at[TK][TM + 1u];
+shared float bt[TK][TN + 1u];
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
     uint m = p[0];
     uint n = p[1];
     uint k = p[2];
     uint flags = p[3];
-    if (idx >= m * n) return;
+    bool trans_a = (flags & 1u) != 0u;
+    bool trans_b = (flags & 2u) != 0u;
+    uint bz = gl_WorkGroupID.z;
+    uint aoff = 0u;
+    uint boff = 0u;
+    uint brank = p[8];
+    uint rem = bz;
+    for (int d = int(brank) - 1; d >= 0; --d) {
+        uint u = uint(d);
+        uint dim = p[9 + u];
+        uint coord = rem % dim;
+        rem /= dim;
+        aoff += coord * p[13 + u];
+        boff += coord * p[17 + u];
+    }
+    uint m0 = gl_WorkGroupID.y * TM;
+    uint n0 = gl_WorkGroupID.x * TN;
+
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+
+    for (uint k0 = 0u; k0 < k; k0 += TK) {
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = tid + s * 256u;
+            uint row;
+            uint kk;
+            if (trans_a) {
+                kk = idx / TM;
+                row = idx % TM;
+            } else {
+                row = idx / TK;
+                kk = idx % TK;
+            }
+            uint row_g = m0 + row;
+            uint kk_g = k0 + kk;
+            float v = 0.0;
+            if (row_g < m && kk_g < k) {
+                v = trans_a ? a[aoff + kk_g * m + row_g] : a[aoff + row_g * k + kk_g];
+            }
+            at[kk][row] = v;
+        }
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = tid + s * 256u;
+            uint col;
+            uint kk;
+            if (trans_b) {
+                col = idx / TK;
+                kk = idx % TK;
+            } else {
+                kk = idx / TN;
+                col = idx % TN;
+            }
+            uint col_g = n0 + col;
+            uint kk_g = k0 + kk;
+            float v = 0.0;
+            if (col_g < n && kk_g < k) {
+                v = trans_b ? b[boff + col_g * k + kk_g] : b[boff + kk_g * n + col_g];
+            }
+            bt[kk][col] = v;
+        }
+        barrier();
+        for (uint kk = 0u; kk < TK; ++kk) {
+            float b0 = at[kk][ty + 0u];
+            float b1 = at[kk][ty + 16u];
+            float b2 = at[kk][ty + 32u];
+            float b3 = at[kk][ty + 48u];
+            float c0 = bt[kk][tx + 0u];
+            float c1 = bt[kk][tx + 16u];
+            float c2 = bt[kk][tx + 32u];
+            float c3 = bt[kk][tx + 48u];
+            a00 += b0 * c0; a01 += b0 * c1; a02 += b0 * c2; a03 += b0 * c3;
+            a10 += b1 * c0; a11 += b1 * c1; a12 += b1 * c2; a13 += b1 * c3;
+            a20 += b2 * c0; a21 += b2 * c1; a22 += b2 * c2; a23 += b2 * c3;
+            a30 += b3 * c0; a31 += b3 * c1; a32 += b3 * c2; a33 += b3 * c3;
+        }
+        barrier();
+    }
+
     float alpha = uintBitsToFloat(p[4]);
     float beta = uintBitsToFloat(p[5]);
     uint cmode = p[6];
-    uint i = idx / n;
-    uint j = idx % n;
-    bool trans_a = (flags & 1u) != 0u;
-    bool trans_b = (flags & 2u) != 0u;
-    float acc = 0.0;
-    for (uint kk = 0u; kk < k; ++kk) {
-        float av = trans_a ? a[kk * m + i] : a[i * k + kk];
-        float bv = trans_b ? b[j * k + kk] : b[kk * n + j];
-        acc += av * bv;
+    float acc[16];
+    acc[0] = a00; acc[1] = a01; acc[2] = a02; acc[3] = a03;
+    acc[4] = a10; acc[5] = a11; acc[6] = a12; acc[7] = a13;
+    acc[8] = a20; acc[9] = a21; acc[10] = a22; acc[11] = a23;
+    acc[12] = a30; acc[13] = a31; acc[14] = a32; acc[15] = a33;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint row = m0 + ty + i * 16u;
+        if (row >= m) continue;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint col = n0 + tx + j * 16u;
+            if (col >= n) continue;
+            float r = alpha * acc[i * 4u + j];
+            if (cmode == 1u) r += beta * c[0];
+            else if (cmode == 2u) r += beta * c[col];
+            else if (cmode == 3u) r += beta * c[row];
+            else if (cmode == 4u) r += beta * c[row * n + col];
+            o[(bz * m + row) * n + col] = r;
+        }
     }
-    float r = alpha * acc;
-    if (cmode == 1u) r += beta * c[0];
-    else if (cmode == 2u) r += beta * c[j];
-    else if (cmode == 3u) r += beta * c[i];
-    else if (cmode == 4u) r += beta * c[idx];
-    o[idx] = r;
 }

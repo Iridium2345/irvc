@@ -1,18 +1,29 @@
-//! Vulkan kernels for elementwise, reduction, norm, pooling and resize ops.
-//!
-//! Parameter-packing loops index several parallel shape/stride arrays with the
-//! same dimension counter; explicit indices stay clearer than synchronized iterators.
-#![allow(clippy::needless_range_loop)]
+//! Vulkan elementwise, reduction, normalization, pooling and resize kernels
+//! over device-resident tensors.
 
-use irvc_backend::{BinaryOp, LayerNormAttr, PoolAttr, ReduceOp, ResizeAttr, UnaryOp};
-use irvc_core::{Error, Result, Tensor, broadcast_shape, broadcast_strides, strides};
+use irvc_backend::{BinaryOp, DevTensor, LayerNormAttr, PoolAttr, ReduceOp, ResizeAttr, UnaryOp};
+use irvc_core::{Error, Result, broadcast_shape, broadcast_strides, strides};
 
-use crate::{Shader, VulkanBackend};
+use crate::Shader;
+use crate::batch::Launch;
+use crate::vk::VkCtx;
 
 const MAX_RANK: usize = 6;
 
-pub(crate) fn unary_op(backend: &VulkanBackend, op: UnaryOp, x: &Tensor) -> Result<Tensor> {
-    let xv = x.as_f32()?;
+fn grid1(total: usize) -> Result<[u32; 3]> {
+    if total == 0 {
+        return Err(Error::shape("dispatch with zero elements"));
+    }
+    let groups = u32::try_from(total.div_ceil(64)).map_err(|_| Error::shape("grid overflow"))?;
+    Ok([groups, 1, 1])
+}
+
+fn one(mut outs: Vec<DevTensor>) -> Result<DevTensor> {
+    outs.pop()
+        .ok_or_else(|| Error::backend("vulkan dispatch returned no output"))
+}
+
+pub(crate) fn unary_op(ctx: &mut VkCtx, op: UnaryOp, x: &DevTensor) -> Result<DevTensor> {
     let (code, alpha): (u32, f32) = match op {
         UnaryOp::Neg => (0, 0.0),
         UnaryOp::Exp => (1, 0.0),
@@ -24,26 +35,24 @@ pub(crate) fn unary_op(backend: &VulkanBackend, op: UnaryOp, x: &Tensor) -> Resu
         UnaryOp::LeakyRelu(a) => (7, a),
         UnaryOp::Sin => (8, 0.0),
     };
-    let n = xv.len();
+    let n = x.numel();
     let params = [n as u32, code, alpha.to_bits()];
-    let out = backend.dispatch1(
-        Shader::Unary,
-        n as u64,
-        [Some(xv), None, None, None],
-        &params,
-        n,
-    )?;
-    Tensor::new_f32(x.shape.clone(), out)
+    let outs = ctx.launch(&Launch {
+        shader: Shader::Unary,
+        groups: grid1(n)?,
+        ins: [Some(x), None, None, None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&x.shape),
+    })?;
+    one(outs)
 }
 
 pub(crate) fn binary_op(
-    backend: &VulkanBackend,
+    ctx: &mut VkCtx,
     op: BinaryOp,
-    a: &Tensor,
-    b: &Tensor,
-) -> Result<Tensor> {
-    let av = a.as_f32()?;
-    let bv = b.as_f32()?;
+    a: &DevTensor,
+    b: &DevTensor,
+) -> Result<DevTensor> {
     let out_shape = broadcast_shape(&a.shape, &b.shape)?;
     let rank = out_shape.len();
     if rank > MAX_RANK {
@@ -62,33 +71,32 @@ pub(crate) fn binary_op(
     let n: usize = out_shape.iter().product();
     let mut params = vec![n as u32, code, rank as u32];
     for d in 0..MAX_RANK {
-        params.push(if d < rank { out_shape[d] as u32 } else { 1 });
+        params.push(out_shape.get(d).copied().unwrap_or(1) as u32);
     }
     for d in 0..MAX_RANK {
-        params.push(if d < rank { sa[d] as u32 } else { 0 });
+        params.push(sa.get(d).copied().unwrap_or(0) as u32);
     }
     for d in 0..MAX_RANK {
-        params.push(if d < rank { sb[d] as u32 } else { 0 });
+        params.push(sb.get(d).copied().unwrap_or(0) as u32);
     }
-    let out = backend.dispatch1(
-        Shader::Binary,
-        n as u64,
-        [Some(av), Some(bv), None, None],
-        &params,
-        n,
-    )?;
-    Tensor::new_f32(out_shape, out)
+    let outs = ctx.launch(&Launch {
+        shader: Shader::Binary,
+        groups: grid1(n)?,
+        ins: [Some(a), Some(b), None, None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&out_shape),
+    })?;
+    one(outs)
 }
 
 pub(crate) fn reduce_op(
-    backend: &VulkanBackend,
+    ctx: &mut VkCtx,
     op: ReduceOp,
-    x: &Tensor,
+    x: &DevTensor,
     axes: &[usize],
     keepdims: bool,
-) -> Result<Tensor> {
-    let xv = x.as_f32()?;
-    let rank = x.rank();
+) -> Result<DevTensor> {
+    let rank = x.shape.len();
     if rank > MAX_RANK {
         return Err(Error::unsupported("vulkan reduce rank > 6"));
     }
@@ -108,8 +116,8 @@ pub(crate) fn reduce_op(
     let mut kept_shape = Vec::new();
     let mut keep_shape = Vec::new();
     let mut rcount = 1usize;
-    for d in 0..rank {
-        if is_red[d] {
+    for (d, &red) in is_red.iter().enumerate() {
+        if red {
             rcount = rcount
                 .checked_mul(x.shape[d])
                 .ok_or_else(|| Error::shape("reduce count overflow"))?;
@@ -127,36 +135,33 @@ pub(crate) fn reduce_op(
     let code = if op == ReduceOp::Mean { 0u32 } else { 1u32 };
     let mut params = vec![out_n as u32, code, rank as u32];
     for d in 0..MAX_RANK {
-        params.push(if d < rank { x.shape[d] as u32 } else { 1 });
+        params.push(x.shape.get(d).copied().unwrap_or(1) as u32);
     }
     for d in 0..MAX_RANK {
-        params.push(if d < rank { in_strides[d] as u32 } else { 0 });
+        params.push(in_strides.get(d).copied().unwrap_or(0) as u32);
     }
     for d in 0..MAX_RANK {
-        params.push(u32::from(d < rank && is_red[d]));
+        params.push(u32::from(is_red.get(d).copied().unwrap_or(false)));
     }
     params.push(rcount.max(1) as u32);
-    let out = backend.dispatch1(
-        Shader::Reduce,
-        out_n as u64,
-        [Some(xv), None, None, None],
-        &params,
-        out_n,
-    )?;
-    Tensor::new_f32(out_shape, out)
+    let outs = ctx.launch(&Launch {
+        shader: Shader::Reduce,
+        groups: grid1(out_n)?,
+        ins: [Some(x), None, None, None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&out_shape),
+    })?;
+    one(outs)
 }
 
 pub(crate) fn layer_norm_op(
-    backend: &VulkanBackend,
-    x: &Tensor,
-    scale: &Tensor,
-    bias: &Tensor,
+    ctx: &mut VkCtx,
+    x: &DevTensor,
+    scale: &DevTensor,
+    bias: &DevTensor,
     attr: &LayerNormAttr,
-) -> Result<Tensor> {
-    let xv = x.as_f32()?;
-    let sv = scale.as_f32()?;
-    let bv = bias.as_f32()?;
-    let rank = x.rank();
+) -> Result<DevTensor> {
+    let rank = x.shape.len();
     if rank == 0 {
         return Err(Error::shape("layer_norm on scalar"));
     }
@@ -173,28 +178,27 @@ pub(crate) fn layer_norm_op(
     }
     let ax = ax as usize;
     let tail: usize = x.shape[ax..].iter().product();
-    let rows = xv.len() / tail.max(1);
-    if sv.len() != tail || bv.len() != tail {
+    let rows = x.numel() / tail.max(1);
+    if scale.numel() != tail || bias.numel() != tail {
         return Err(Error::shape(format!(
             "layer_norm scale/bias len {}/{} != tail {tail}",
-            sv.len(),
-            bv.len()
+            scale.numel(),
+            bias.numel()
         )));
     }
     let params = [rows as u32, tail as u32, attr.eps.to_bits()];
-    let out = backend.dispatch1(
-        Shader::LayerNorm,
-        rows as u64,
-        [Some(xv), Some(sv), Some(bv), None],
-        &params,
-        xv.len(),
-    )?;
-    Tensor::new_f32(x.shape.clone(), out)
+    let outs = ctx.launch(&Launch {
+        shader: Shader::LayerNorm,
+        groups: grid1(rows)?,
+        ins: [Some(x), Some(scale), Some(bias), None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&x.shape),
+    })?;
+    one(outs)
 }
 
-pub(crate) fn softmax_op(backend: &VulkanBackend, x: &Tensor, axis: i64) -> Result<Tensor> {
-    let xv = x.as_f32()?;
-    let rank = x.rank();
+pub(crate) fn softmax_op(ctx: &mut VkCtx, x: &DevTensor, axis: i64) -> Result<DevTensor> {
+    let rank = x.shape.len();
     let ax = if axis < 0 { axis + rank as i64 } else { axis };
     if ax < 0 || ax >= rank as i64 {
         return Err(Error::shape(format!(
@@ -207,56 +211,53 @@ pub(crate) fn softmax_op(backend: &VulkanBackend, x: &Tensor, axis: i64) -> Resu
     let inner: usize = x.shape[ax + 1..].iter().product();
     let total = outer * inner;
     let params = [outer as u32, dim as u32, inner as u32];
-    let out = backend.dispatch1(
-        Shader::Softmax,
-        total as u64,
-        [Some(xv), None, None, None],
-        &params,
-        xv.len(),
-    )?;
-    Tensor::new_f32(x.shape.clone(), out)
+    let outs = ctx.launch(&Launch {
+        shader: Shader::Softmax,
+        groups: grid1(total)?,
+        ins: [Some(x), None, None, None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&x.shape),
+    })?;
+    one(outs)
 }
 
 pub(crate) fn instance_norm_op(
-    backend: &VulkanBackend,
-    x: &Tensor,
-    scale: &Tensor,
-    bias: &Tensor,
+    ctx: &mut VkCtx,
+    x: &DevTensor,
+    scale: &DevTensor,
+    bias: &DevTensor,
     eps: f32,
-) -> Result<Tensor> {
-    let xv = x.as_f32()?;
-    let sv = scale.as_f32()?;
-    let bv = bias.as_f32()?;
-    if x.rank() < 2 {
+) -> Result<DevTensor> {
+    if x.shape.len() < 2 {
         return Err(Error::shape("instance_norm requires rank >= 2"));
     }
     let c = x.shape[1];
     let sp: usize = x.shape[2..].iter().product();
-    if sv.len() != c || bv.len() != c {
+    if scale.numel() != c || bias.numel() != c {
         return Err(Error::shape(format!(
             "instance_norm scale/bias len {}/{} != channels {c}",
-            sv.len(),
-            bv.len()
+            scale.numel(),
+            bias.numel()
         )));
     }
     let rows = x.shape[0] * c;
     let params = [rows as u32, sp as u32, c as u32, eps.to_bits()];
-    let out = backend.dispatch1(
-        Shader::InstanceNorm,
-        rows as u64,
-        [Some(xv), Some(sv), Some(bv), None],
-        &params,
-        xv.len(),
-    )?;
-    Tensor::new_f32(x.shape.clone(), out)
+    let outs = ctx.launch(&Launch {
+        shader: Shader::InstanceNorm,
+        groups: grid1(rows)?,
+        ins: [Some(x), Some(scale), Some(bias), None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&x.shape),
+    })?;
+    one(outs)
 }
 
 pub(crate) fn average_pool_op(
-    backend: &VulkanBackend,
-    x: &Tensor,
+    ctx: &mut VkCtx,
+    x: &DevTensor,
     attr: &PoolAttr,
-) -> Result<Tensor> {
-    if x.rank() != 4 {
+) -> Result<DevTensor> {
+    if x.shape.len() != 4 {
         return Err(Error::unsupported("vulkan AveragePool rank != 4"));
     }
     if attr.kernel_shape.len() < 2 || attr.strides.len() < 2 || attr.pads.len() < 4 {
@@ -269,7 +270,6 @@ pub(crate) fn average_pool_op(
     let oh = (h + pt + pb - kh) / sh + 1;
     let ow = (wd + pl + pr - kw) / sw + 1;
     let total = n * c * oh * ow;
-    let xv = x.as_f32()?;
     let params = [
         total as u32,
         c as u32,
@@ -284,22 +284,23 @@ pub(crate) fn average_pool_op(
         oh as u32,
         ow as u32,
     ];
-    let out = backend.dispatch1(
-        Shader::AvgPool,
-        total as u64,
-        [Some(xv), None, None, None],
-        &params,
-        total,
-    )?;
-    Tensor::new_f32(vec![n, c, oh, ow], out)
+    let out_shape = vec![n, c, oh, ow];
+    let outs = ctx.launch(&Launch {
+        shader: Shader::AvgPool,
+        groups: grid1(total)?,
+        ins: [Some(x), None, None, None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&out_shape),
+    })?;
+    one(outs)
 }
 
 pub(crate) fn resize_op(
-    backend: &VulkanBackend,
-    x: &Tensor,
+    ctx: &mut VkCtx,
+    x: &DevTensor,
     scales: &[f32],
     attr: &ResizeAttr,
-) -> Result<Tensor> {
+) -> Result<DevTensor> {
     if attr.mode != "nearest" {
         return Err(Error::unsupported(&format!("Resize mode {}", attr.mode)));
     }
@@ -315,7 +316,7 @@ pub(crate) fn resize_op(
             attr.nearest_mode
         )));
     }
-    let rank = x.rank();
+    let rank = x.shape.len();
     if rank > MAX_RANK {
         return Err(Error::unsupported("vulkan Resize rank > 6"));
     }
@@ -335,28 +336,23 @@ pub(crate) fn resize_op(
     let in_strides = strides(&x.shape);
     let mut params = vec![total as u32, rank as u32];
     for d in 0..MAX_RANK {
-        params.push(if d < rank { x.shape[d] as u32 } else { 1 });
+        params.push(x.shape.get(d).copied().unwrap_or(1) as u32);
     }
     for d in 0..MAX_RANK {
-        params.push(if d < rank { in_strides[d] as u32 } else { 0 });
+        params.push(in_strides.get(d).copied().unwrap_or(0) as u32);
     }
     for d in 0..MAX_RANK {
-        params.push(if d < rank { out_shape[d] as u32 } else { 1 });
+        params.push(out_shape.get(d).copied().unwrap_or(1) as u32);
     }
     for d in 0..MAX_RANK {
-        params.push(if d < rank {
-            scales[d].to_bits()
-        } else {
-            1.0f32.to_bits()
-        });
+        params.push(scales.get(d).unwrap_or(&1.0).to_bits());
     }
-    let xv = x.as_f32()?;
-    let out = backend.dispatch1(
-        Shader::Resize,
-        total as u64,
-        [Some(xv), None, None, None],
-        &params,
-        total,
-    )?;
-    Tensor::new_f32(out_shape, out)
+    let outs = ctx.launch(&Launch {
+        shader: Shader::Resize,
+        groups: grid1(total)?,
+        ins: [Some(x), None, None, None],
+        params: &params,
+        out_shapes: std::slice::from_ref(&out_shape),
+    })?;
+    one(outs)
 }

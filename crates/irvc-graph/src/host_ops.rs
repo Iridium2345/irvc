@@ -67,7 +67,8 @@ pub fn shape_of(t: &Tensor) -> Result<Tensor> {
     Tensor::new_i64(vec![n], dims)
 }
 
-pub fn reshape(t: &Tensor, shape_in: &[i64], allowzero: bool) -> Result<Tensor> {
+/// Output shape of `reshape`; shared by host and device-resident execution.
+pub fn reshape_shape(shape: &[usize], shape_in: &[i64], allowzero: bool) -> Result<Vec<usize>> {
     let mut out: Vec<usize> = Vec::with_capacity(shape_in.len());
     let mut infer_at: Option<usize> = None;
     for (i, &d) in shape_in.iter().enumerate() {
@@ -78,7 +79,7 @@ pub fn reshape(t: &Tensor, shape_in: &[i64], allowzero: bool) -> Result<Tensor> 
             infer_at = Some(i);
             out.push(1);
         } else if d == 0 && !allowzero {
-            let src = *t.shape.get(i).ok_or_else(|| {
+            let src = *shape.get(i).ok_or_else(|| {
                 Error::shape(format!("reshape: zero dim at axis {i} out of range"))
             })?;
             out.push(src);
@@ -89,7 +90,7 @@ pub fn reshape(t: &Tensor, shape_in: &[i64], allowzero: bool) -> Result<Tensor> 
             );
         }
     }
-    let numel = t.numel();
+    let numel: usize = shape.iter().product();
     let known: usize = out.iter().product();
     if let Some(i) = infer_at {
         if known == 0 || !numel.is_multiple_of(known) {
@@ -99,6 +100,11 @@ pub fn reshape(t: &Tensor, shape_in: &[i64], allowzero: bool) -> Result<Tensor> 
         }
         out[i] = numel / known;
     }
+    Ok(out)
+}
+
+pub fn reshape(t: &Tensor, shape_in: &[i64], allowzero: bool) -> Result<Tensor> {
+    let out = reshape_shape(&t.shape, shape_in, allowzero)?;
     t.reshape(out)
 }
 
@@ -147,8 +153,10 @@ pub fn transpose(t: &Tensor, perm: Option<&[i64]>) -> Result<Tensor> {
     remap(t, out_shape, &map)
 }
 
-pub fn unsqueeze(t: &Tensor, axes: &[i64]) -> Result<Tensor> {
-    let new_rank = t.rank() + axes.len();
+/// Output shape of `unsqueeze`; shared by host and device-resident execution.
+pub fn unsqueeze_shape(shape: &[usize], axes: &[i64]) -> Result<Vec<usize>> {
+    let rank = shape.len();
+    let new_rank = rank + axes.len();
     let mut pos: Vec<usize> = axes
         .iter()
         .map(|&a| norm_axis(a, new_rank))
@@ -165,22 +173,28 @@ pub fn unsqueeze(t: &Tensor, axes: &[i64]) -> Result<Tensor> {
         if pos.contains(&i) {
             out.push(1);
         } else {
-            out.push(t.shape[src]);
+            out.push(shape[src]);
             src += 1;
         }
     }
+    Ok(out)
+}
+
+pub fn unsqueeze(t: &Tensor, axes: &[i64]) -> Result<Tensor> {
+    let out = unsqueeze_shape(&t.shape, axes)?;
     Ok(Tensor {
         shape: out,
         data: t.data.clone(),
     })
 }
 
-pub fn squeeze(t: &Tensor, axes: Option<&[i64]>) -> Result<Tensor> {
-    let rank = t.rank();
+/// Output shape of `squeeze`; shared by host and device-resident execution.
+pub fn squeeze_shape(shape: &[usize], axes: Option<&[i64]>) -> Result<Vec<usize>> {
+    let rank = shape.len();
     let mut out = Vec::new();
     match axes {
         None => {
-            for &d in &t.shape {
+            for &d in shape {
                 if d != 1 {
                     out.push(d);
                 }
@@ -190,21 +204,26 @@ pub fn squeeze(t: &Tensor, axes: Option<&[i64]>) -> Result<Tensor> {
             let mut drop = vec![false; rank];
             for &a in ax {
                 let p = norm_axis(a, rank)?;
-                if t.shape[p] != 1 {
+                if shape[p] != 1 {
                     return Err(Error::shape(format!(
                         "squeeze: axis {a} dim {} != 1",
-                        t.shape[p]
+                        shape[p]
                     )));
                 }
                 drop[p] = true;
             }
             for (i, &dropped) in drop.iter().enumerate() {
                 if !dropped {
-                    out.push(t.shape[i]);
+                    out.push(shape[i]);
                 }
             }
         }
     }
+    Ok(out)
+}
+
+pub fn squeeze(t: &Tensor, axes: Option<&[i64]>) -> Result<Tensor> {
+    let out = squeeze_shape(&t.shape, axes)?;
     Ok(Tensor {
         shape: out,
         data: t.data.clone(),

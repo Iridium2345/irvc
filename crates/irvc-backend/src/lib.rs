@@ -2,7 +2,13 @@
 //!
 //! Heavy numeric ops are expressed on dense host [`Tensor`] values; the graph
 //! executor in `irvc-graph` binds each graph to a backend implementation and
-//! handles shape/metadata ops on the host.
+//! handles shape/metadata ops on the host. Backends with device memory also
+//! implement [`device::DeviceExec`], reached through [`Backend::device_exec`],
+//! so the executor can keep intermediates device-resident.
+
+pub mod device;
+
+pub use device::{DevGruOutput, DevTensor, DeviceExec};
 
 use irvc_core::{Result, Tensor};
 
@@ -138,6 +144,13 @@ pub enum ReduceOp {
 /// Dense numeric kernels used by graph execution.
 pub trait Backend: Send + Sync {
     fn kind(&self) -> BackendKind;
+
+    /// Device-resident execution surface; `None` when the backend keeps every
+    /// tensor in host memory (the host-tensor methods above are then the only
+    /// path the graph executor uses).
+    fn device_exec(&self) -> Option<&dyn DeviceExec> {
+        None
+    }
 
     fn conv(&self, x: &Tensor, w: &Tensor, b: Option<&Tensor>, attr: &ConvAttr) -> Result<Tensor>;
 

@@ -6,7 +6,7 @@ layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
 layout(set = 0, binding = 3) readonly buffer In1 { float w[]; };
 layout(set = 0, binding = 4) readonly buffer In2 { float r[]; };
 layout(set = 0, binding = 5) readonly buffer In3 { float b[]; };
-layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+layout(push_constant) uniform Params { uint p[32]; };
 
 shared float hsh[256];
 shared float rsh[256];

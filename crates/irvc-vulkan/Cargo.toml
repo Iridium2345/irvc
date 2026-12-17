@@ -9,3 +9,8 @@ build = "build.rs"
 irvc-core = { workspace = true }
 irvc-backend = { workspace = true }
 ash = "0.38.0"
+
+[dev-dependencies]
+irvc-cpu = { workspace = true }
+irvc-graph = { workspace = true }
+irvc-onnx = { workspace = true }

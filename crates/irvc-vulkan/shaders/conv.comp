@@ -1,54 +1,149 @@
 #version 450
-layout(local_size_x = 64) in;
+layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) buffer Out { float o[]; };
 layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
 layout(set = 0, binding = 3) readonly buffer In1 { float w[]; };
 layout(set = 0, binding = 4) readonly buffer In2 { float bias[]; };
-layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+layout(push_constant) uniform Params { uint p[32]; };
+
+// Implicit-GEMM tiling: 64 channels x 64 spatial positions per workgroup,
+// 16 reduction steps per shared tile, 4x4 register tile per thread.
+const uint TM = 64u;
+const uint TN = 64u;
+const uint TK = 16u;
+
+shared float wt[TK][TM + 1u];
+shared float xt[TK][TN + 1u];
+shared uint kci[TK];
+shared uint kki[TK];
+shared uint kkj[TK];
+shared uint poh[TN];
+shared uint pow_[TN];
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= p[0]) return;
-    uint n = p[2];
-    uint cin = p[3];
-    uint cout = p[4];
-    uint h = p[5];
-    uint wd = p[6];
-    uint kh = p[7];
-    uint kw = p[8];
-    uint sh = p[9];
-    uint sw = p[10];
-    uint ph = p[11];
-    uint pw = p[12];
-    uint dh = p[13];
-    uint dw = p[14];
-    uint oh = p[15];
-    uint ow = p[16];
-    uint group = p[17];
-    uint has_bias = p[18];
-    uint ow_i = idx % ow;
-    uint t = idx / ow;
-    uint oh_i = t % oh;
-    t /= oh;
-    uint co = t % cout;
-    uint ni = t / cout;
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint cin = p[1];
+    uint cout = p[2];
+    uint h = p[3];
+    uint wd = p[4];
+    uint kh = p[5];
+    uint kw = p[6];
+    uint sh = p[7];
+    uint sw = p[8];
+    uint ph = p[9];
+    uint pw = p[10];
+    uint dh = p[11];
+    uint dw = p[12];
+    uint oh = p[13];
+    uint ow = p[14];
+    uint group = p[15];
+    uint has_bias = p[16];
+    uint gz = gl_WorkGroupID.z;
+    uint g = gz % group;
+    uint ni = gz / group;
     uint cin_g = cin / group;
-    uint co_g = cout / group;
-    uint g = co / co_g;
-    float acc = has_bias != 0u ? bias[co] : 0.0;
-    for (uint ci = 0u; ci < cin_g; ++ci) {
-        uint ci_g = g * cin_g + ci;
-        uint xbase = (ni * cin + ci_g) * h * wd;
-        uint wbase = (co * cin_g + ci) * kh * kw;
-        for (uint ki = 0u; ki < kh; ++ki) {
-            int ih = int(oh_i * sh + ki * dh) - int(ph);
-            if (ih < 0 || ih >= int(h)) continue;
-            for (uint kj = 0u; kj < kw; ++kj) {
-                int iw = int(ow_i * sw + kj * dw) - int(pw);
-                if (iw < 0 || iw >= int(wd)) continue;
-                acc += x[xbase + uint(ih) * wd + uint(iw)] * w[wbase + ki * kw + kj];
-            }
+    uint cout_g = cout / group;
+    uint khw = kh * kw;
+    uint ktot = cin_g * khw;
+    uint spatial = oh * ow;
+    uint co_base = gl_WorkGroupID.y * TM;
+    uint pos_base = gl_WorkGroupID.x * TN;
+
+    if (tid < TN) {
+        uint pos = pos_base + tid;
+        if (pos < spatial) {
+            poh[tid] = pos / ow;
+            pow_[tid] = pos % ow;
+        } else {
+            poh[tid] = 0u;
+            pow_[tid] = 0u;
         }
     }
-    o[idx] = acc;
+
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+
+    for (uint k0 = 0u; k0 < ktot; k0 += TK) {
+        if (tid < TK) {
+            uint k = k0 + tid;
+            if (k < ktot) {
+                uint ci = k / khw;
+                uint rem = k % khw;
+                kci[tid] = ci;
+                kki[tid] = rem / kw;
+                kkj[tid] = rem % kw;
+            } else {
+                kci[tid] = 0u;
+                kki[tid] = 0u;
+                kkj[tid] = 0u;
+            }
+        }
+        barrier();
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = tid + s * 256u;
+            uint kk = idx / TM;
+            uint mm = idx % TM;
+            uint k = k0 + kk;
+            uint co = co_base + mm;
+            float v = 0.0;
+            if (k < ktot && co < cout_g)
+                v = w[(g * cout_g + co) * ktot + k];
+            wt[kk][mm] = v;
+        }
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = tid + s * 256u;
+            uint kk = idx / TN;
+            uint j = idx % TN;
+            uint k = k0 + kk;
+            uint pos = pos_base + j;
+            float v = 0.0;
+            if (k < ktot && pos < spatial) {
+                int ih = int(poh[j] * sh + kki[kk] * dh) - int(ph);
+                int iw = int(pow_[j] * sw + kkj[kk] * dw) - int(pw);
+                if (ih >= 0 && ih < int(h) && iw >= 0 && iw < int(wd)) {
+                    uint ci = g * cin_g + kci[kk];
+                    v = x[((ni * cin + ci) * h + uint(ih)) * wd + uint(iw)];
+                }
+            }
+            xt[kk][j] = v;
+        }
+        barrier();
+        for (uint kk = 0u; kk < TK; ++kk) {
+            float b0 = wt[kk][ty * 4u + 0u];
+            float b1 = wt[kk][ty * 4u + 1u];
+            float b2 = wt[kk][ty * 4u + 2u];
+            float b3 = wt[kk][ty * 4u + 3u];
+            float c0 = xt[kk][tx * 4u + 0u];
+            float c1 = xt[kk][tx * 4u + 1u];
+            float c2 = xt[kk][tx * 4u + 2u];
+            float c3 = xt[kk][tx * 4u + 3u];
+            a00 += b0 * c0; a01 += b0 * c1; a02 += b0 * c2; a03 += b0 * c3;
+            a10 += b1 * c0; a11 += b1 * c1; a12 += b1 * c2; a13 += b1 * c3;
+            a20 += b2 * c0; a21 += b2 * c1; a22 += b2 * c2; a23 += b2 * c3;
+            a30 += b3 * c0; a31 += b3 * c1; a32 += b3 * c2; a33 += b3 * c3;
+        }
+        barrier();
+    }
+
+    float acc[16];
+    acc[0] = a00; acc[1] = a01; acc[2] = a02; acc[3] = a03;
+    acc[4] = a10; acc[5] = a11; acc[6] = a12; acc[7] = a13;
+    acc[8] = a20; acc[9] = a21; acc[10] = a22; acc[11] = a23;
+    acc[12] = a30; acc[13] = a31; acc[14] = a32; acc[15] = a33;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint co_l = ty * 4u + i;
+        uint co = co_base + co_l;
+        if (co >= cout_g) continue;
+        float bv = has_bias != 0u ? bias[g * cout_g + co] : 0.0;
+        uint row = (ni * cout + g * cout_g + co) * spatial;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint pos = pos_base + tx * 4u + j;
+            if (pos >= spatial) continue;
+            o[row + pos] = acc[i * 4u + j] + bv;
+        }
+    }
 }

@@ -84,6 +84,9 @@ dependencies = [
  "ash",
  "irvc-backend",
  "irvc-core",
+ "irvc-cpu",
+ "irvc-graph",
+ "irvc-onnx",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) buffer Out { float o[]; };
 layout(set = 0, binding = 2) readonly buffer In0 { float a[]; };
-layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+layout(push_constant) uniform Params { uint p[32]; };
 
 float fast_erf(float x) {
     float s = x < 0.0 ? -1.0 : 1.0;

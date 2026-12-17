@@ -1,14 +1,17 @@
-//! Minimal Vulkan compute context: one device, one queue, fixed 7-binding layout.
+//! Vulkan compute context: one device, one queue, device-resident tensor
+//! handles over a pooled buffer arena and batched compute dispatch.
 
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
-use irvc_core::{Error, Result};
+use irvc_backend::DevTensor;
+use irvc_core::{Error, Result, Tensor};
 
 use crate::Shader;
 
-/// Device buffer handle plus its persistently mapped host pointer.
+/// Device buffer plus its persistently mapped host pointer.
 #[derive(Debug, Clone, Copy)]
 pub struct Buf {
     pub buffer: vk::Buffer,
@@ -17,7 +20,29 @@ pub struct Buf {
     pub mapped: *mut u8,
 }
 
-fn verr(what: &str, e: impl std::fmt::Debug) -> Error {
+/// One device-resident tensor buffer with its reference count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Slot {
+    pub buf: Buf,
+    pub elems: usize,
+    pub refs: u32,
+}
+
+/// Observability counters for the residency/pooling behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VkStats {
+    pub uploads: u64,
+    pub downloads: u64,
+    pub dispatches: u64,
+    pub buffers_created: u64,
+    pub buffer_reuses: u64,
+    pub batches: u64,
+    pub barriers: u64,
+}
+
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn verr(what: &str, e: impl std::fmt::Debug) -> Error {
     Error::backend(format!("vulkan {what}: {e:?}"))
 }
 
@@ -25,23 +50,35 @@ fn align16(n: usize) -> u64 {
     (n.max(16).div_ceil(16) * 16) as u64
 }
 
+/// Push-constant words declared by every shader (`uint p[32]`).
+pub(crate) const PUSH_WORDS: usize = 32;
+
 pub struct VkCtx {
-    device: ash::Device,
-    queue: vk::Queue,
-    cmd_pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
-    desc_layout: vk::DescriptorSetLayout,
-    pipe_layout: vk::PipelineLayout,
-    desc_pool: vk::DescriptorPool,
-    desc_set: vk::DescriptorSet,
-    pipelines: HashMap<Shader, vk::Pipeline>,
-    free_bufs: Vec<Buf>,
-    dummy: Buf,
-    mem_props: vk::PhysicalDeviceMemoryProperties,
-    max_groups_x: u32,
-    max_invocations: u32,
-    max_storage_range: u64,
+    pub(crate) device: ash::Device,
+    pub(crate) queue: vk::Queue,
+    pub(crate) cmd_pool: vk::CommandPool,
+    pub(crate) cmd: vk::CommandBuffer,
+    pub(crate) fence: vk::Fence,
+    pub(crate) desc_layout: vk::DescriptorSetLayout,
+    pub(crate) pipe_layout: vk::PipelineLayout,
+    pub(crate) desc_pool: vk::DescriptorPool,
+    pub(crate) pipe_cache: vk::PipelineCache,
+    pub(crate) pipelines: HashMap<Shader, vk::Pipeline>,
+    pub(crate) free_bufs: Vec<Buf>,
+    pub(crate) pending_free: Vec<Buf>,
+    pub(crate) slots: HashMap<u64, Slot>,
+    pub(crate) next_id: u64,
+    pub(crate) owner: u64,
+    pub(crate) dummy: Buf,
+    pub(crate) batch_open: bool,
+    pub(crate) batch_dispatches: u32,
+    pub(crate) sets_used: u32,
+    pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) max_groups: [u32; 3],
+    pub(crate) max_invocations: u32,
+    pub(crate) max_storage_range: u64,
+    pub(crate) max_push: u32,
+    pub stats: VkStats,
     instance: ash::Instance,
     pub device_name: String,
     _entry: ash::Entry,
@@ -56,6 +93,7 @@ impl Drop for VkCtx {
             for p in self.pipelines.values() {
                 self.device.destroy_pipeline(*p, None);
             }
+            self.device.destroy_pipeline_cache(self.pipe_cache, None);
             self.device.destroy_pipeline_layout(self.pipe_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.desc_layout, None);
@@ -63,7 +101,13 @@ impl Drop for VkCtx {
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_fence(self.fence, None);
             self.destroy_buf(self.dummy);
+            for s in self.slots.values() {
+                self.destroy_buf(s.buf);
+            }
             for b in &self.free_bufs {
+                self.destroy_buf(*b);
+            }
+            for b in &self.pending_free {
                 self.destroy_buf(*b);
             }
             self.device.destroy_device(None);
@@ -72,7 +116,7 @@ impl Drop for VkCtx {
     }
 }
 
-fn spv(shader: Shader) -> &'static [u8] {
+pub(crate) fn shader_spv(shader: Shader) -> &'static [u8] {
     match shader {
         Shader::Unary => include_bytes!(concat!(env!("OUT_DIR"), "/unary.spv")),
         Shader::Binary => include_bytes!(concat!(env!("OUT_DIR"), "/binary.spv")),
@@ -83,30 +127,39 @@ fn spv(shader: Shader) -> &'static [u8] {
         Shader::AvgPool => include_bytes!(concat!(env!("OUT_DIR"), "/avgpool.spv")),
         Shader::Conv => include_bytes!(concat!(env!("OUT_DIR"), "/conv.spv")),
         Shader::ConvTranspose => include_bytes!(concat!(env!("OUT_DIR"), "/convtranspose.spv")),
-        Shader::MatMul => include_bytes!(concat!(env!("OUT_DIR"), "/matmul.spv")),
         Shader::Gemm => include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
         Shader::Resize => include_bytes!(concat!(env!("OUT_DIR"), "/resize.spv")),
         Shader::Gru => include_bytes!(concat!(env!("OUT_DIR"), "/gru.spv")),
     }
 }
 
+/// Prefer a host-visible, host-cached coherent memory type: the CPU reads
+/// mapped memory for graph outputs and host-op boundaries, and uncached
+/// coherent reads measure ~0.2 GB/s versus ~16 GB/s cached on the integrated
+/// target GPU. Fall back to a host-visible device-local type when no cached
+/// one exists.
 fn pick_mem(props: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Result<u32> {
+    let mut cached: Option<u32> = None;
     let mut fallback: Option<u32> = None;
     for i in 0..props.memory_type_count {
         if bits & (1 << i) == 0 {
             continue;
         }
         let f = props.memory_types[i as usize].property_flags;
-        if f.contains(
+        if !f.contains(
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         ) {
-            if f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-                return Ok(i);
-            }
+            continue;
+        }
+        if f.contains(vk::MemoryPropertyFlags::HOST_CACHED) {
+            cached.get_or_insert(i);
+        } else if f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
             fallback.get_or_insert(i);
         }
     }
-    fallback.ok_or_else(|| Error::backend("no host-visible coherent Vulkan memory type"))
+    cached
+        .or(fallback)
+        .ok_or_else(|| Error::backend("no host-visible coherent Vulkan memory type"))
 }
 
 impl VkCtx {
@@ -175,7 +228,7 @@ impl VkCtx {
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| verr("create fence", e))?;
 
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..7u32)
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..6u32)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -187,23 +240,26 @@ impl VkCtx {
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let desc_layout = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }
             .map_err(|e| verr("create descriptor set layout", e))?;
-        let pl_info =
-            vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&desc_layout));
+        let push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size((PUSH_WORDS * 4) as u32);
+        let pl_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&desc_layout))
+            .push_constant_ranges(std::slice::from_ref(&push_range));
         let pipe_layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
             .map_err(|e| verr("create pipeline layout", e))?;
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(7)];
+            .descriptor_count(6 * MAX_SETS)];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&sizes)
-            .max_sets(1);
+            .max_sets(MAX_SETS);
         let desc_pool = unsafe { device.create_descriptor_pool(&dp_info, None) }
             .map_err(|e| verr("create descriptor pool", e))?;
-        let set_alloc = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(desc_pool)
-            .set_layouts(std::slice::from_ref(&desc_layout));
-        let desc_set = unsafe { device.allocate_descriptor_sets(&set_alloc) }
-            .map_err(|e| verr("allocate descriptor set", e))?[0];
+        let pipe_cache =
+            unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+                .map_err(|e| verr("create pipeline cache", e))?;
 
         let mut ctx = Self {
             device,
@@ -214,23 +270,39 @@ impl VkCtx {
             desc_layout,
             pipe_layout,
             desc_pool,
-            desc_set,
+            pipe_cache,
             pipelines: HashMap::new(),
             free_bufs: Vec::new(),
+            pending_free: Vec::new(),
+            slots: HashMap::new(),
+            next_id: 1,
+            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             dummy: Buf {
                 buffer: vk::Buffer::null(),
                 mem: vk::DeviceMemory::null(),
                 size: 0,
                 mapped: std::ptr::null_mut(),
             },
+            batch_open: false,
+            batch_dispatches: 0,
+            sets_used: 0,
             mem_props,
-            max_groups_x: props.limits.max_compute_work_group_count[0],
+            max_groups: props.limits.max_compute_work_group_count,
             max_invocations: props.limits.max_compute_work_group_invocations,
             max_storage_range: u64::from(props.limits.max_storage_buffer_range),
+            max_push: props.limits.max_push_constants_size,
+            stats: VkStats::default(),
             instance,
             device_name,
             _entry: entry,
         };
+        if ctx.max_push < (PUSH_WORDS * 4) as u32 {
+            return Err(Error::backend(format!(
+                "vulkan maxPushConstantsSize {} < required {}",
+                ctx.max_push,
+                PUSH_WORDS * 4
+            )));
+        }
         ctx.dummy = ctx.create_buf(16)?;
         Ok(ctx)
     }
@@ -262,6 +334,7 @@ impl VkCtx {
                 .map_memory(mem, 0, req.size, vk::MemoryMapFlags::empty())
         }
         .map_err(|e| verr("map memory", e))? as *mut u8;
+        self.stats.buffers_created += 1;
         Ok(Buf {
             buffer,
             mem,
@@ -281,7 +354,8 @@ impl VkCtx {
         }
     }
 
-    pub fn alloc(&mut self, bytes: usize) -> Result<Buf> {
+    /// Borrow a buffer of `bytes`, reusing a free pooled buffer when one fits.
+    fn alloc_buf(&mut self, bytes: usize) -> Result<Buf> {
         let size = align16(bytes);
         let mut best: Option<usize> = None;
         for (i, b) in self.free_bufs.iter().enumerate() {
@@ -290,200 +364,129 @@ impl VkCtx {
             }
         }
         if let Some(i) = best {
+            self.stats.buffer_reuses += 1;
             return Ok(self.free_bufs.swap_remove(i));
         }
         self.create_buf(size)
     }
 
-    fn pipeline(&mut self, shader: Shader) -> Result<vk::Pipeline> {
-        if let Some(p) = self.pipelines.get(&shader) {
-            return Ok(*p);
+    pub(crate) fn slot(&self, t: &DevTensor) -> Result<Slot> {
+        if t.owner != self.owner {
+            return Err(Error::backend(
+                "device tensor belongs to a different vulkan context",
+            ));
         }
-        let bytes = spv(shader);
-        let words: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().expect("spirv word is 4 bytes")))
-            .collect();
-        let mod_info = vk::ShaderModuleCreateInfo::default().code(&words);
-        let module = unsafe { self.device.create_shader_module(&mod_info, None) }
-            .map_err(|e| verr("create shader module", e))?;
-        let entry = CString::new("main").expect("valid C string");
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(&entry);
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(self.pipe_layout);
-        let res = unsafe {
-            self.device.create_compute_pipelines(
-                vk::PipelineCache::null(),
-                std::slice::from_ref(&info),
-                None,
-            )
-        };
-        unsafe { self.device.destroy_shader_module(module, None) };
-        let pipeline = res
-            .map_err(|(_, e)| verr("create compute pipeline", e))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::backend("compute pipeline creation returned none"))?;
-        self.pipelines.insert(shader, pipeline);
-        Ok(pipeline)
-    }
-
-    /// Run one compute dispatch and return output tensors as flat f32 vectors.
-    pub fn dispatch(
-        &mut self,
-        shader: Shader,
-        total_threads: u64,
-        inputs: [Option<&[f32]>; 4],
-        params: &[u32],
-        out_lens: &[usize],
-    ) -> Result<Vec<Vec<f32>>> {
-        let mut owned: Vec<Buf> = Vec::new();
-        let res = self.dispatch_owned(&mut owned, shader, total_threads, inputs, params, out_lens);
-        for b in owned {
-            self.free_bufs.push(b);
-        }
-        res
-    }
-
-    fn dispatch_owned(
-        &mut self,
-        owned: &mut Vec<Buf>,
-        shader: Shader,
-        total_threads: u64,
-        inputs: [Option<&[f32]>; 4],
-        params: &[u32],
-        out_lens: &[usize],
-    ) -> Result<Vec<Vec<f32>>> {
-        if out_lens.is_empty() || out_lens.len() > 2 {
-            return Err(Error::backend("dispatch expects 1 or 2 output tensors"));
-        }
-        let local = u64::from(shader.local_size());
-        if local > u64::from(self.max_invocations) {
+        let s = *self
+            .slots
+            .get(&t.id)
+            .ok_or_else(|| Error::backend(format!("unknown device tensor {}", t.id)))?;
+        if s.elems != t.numel() {
             return Err(Error::backend(format!(
-                "shader local size {local} exceeds device limit {}",
-                self.max_invocations
+                "device tensor {} shape {:?} has {} elems, buffer holds {}",
+                t.id,
+                t.shape,
+                t.numel(),
+                s.elems
             )));
         }
-        let groups = total_threads.div_ceil(local);
-        if groups == 0 || groups > u64::from(self.max_groups_x) {
-            return Err(Error::backend(format!(
-                "dispatch group count {groups} invalid (limit {})",
-                self.max_groups_x
-            )));
+        Ok(s)
+    }
+
+    pub(crate) fn new_slot(&mut self, elems: usize) -> Result<(u64, Buf)> {
+        if elems == 0 {
+            return Err(Error::backend("device tensor with zero elements"));
         }
-        let pipeline = self.pipeline(shader)?;
-        let mut out_bufs = [self.dummy; 2];
-        for (i, &n) in out_lens.iter().enumerate() {
-            if n == 0 {
-                return Err(Error::backend("dispatch with empty output"));
-            }
-            let b = self.alloc(n * 4)?;
-            owned.push(b);
-            out_bufs[i] = b;
+        let buf = self.alloc_buf(elems * 4)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.slots.insert(
+            id,
+            Slot {
+                buf,
+                elems,
+                refs: 1,
+            },
+        );
+        Ok((id, buf))
+    }
+
+    pub(crate) fn handle(&self, id: u64, shape: Vec<usize>) -> DevTensor {
+        DevTensor {
+            owner: self.owner,
+            id,
+            shape,
         }
-        let mut in_handles = [self.dummy.buffer; 4];
-        for (i, slot) in inputs.iter().enumerate() {
-            if let Some(data) = slot {
-                if data.is_empty() {
-                    return Err(Error::backend("dispatch with empty input"));
-                }
-                let b = self.alloc(data.len() * 4)?;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr() as *const u8,
-                        b.mapped,
-                        data.len() * 4,
-                    );
-                }
-                owned.push(b);
-                in_handles[i] = b.buffer;
-            }
-        }
-        let pbuf = self.alloc(params.len().max(1) * 4)?;
-        owned.push(pbuf);
-        if !params.is_empty() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    params.as_ptr() as *const u8,
-                    pbuf.mapped,
-                    params.len() * 4,
-                );
-            }
-        }
-        let handles = [
-            out_bufs[0].buffer,
-            out_bufs[1].buffer,
-            in_handles[0],
-            in_handles[1],
-            in_handles[2],
-            in_handles[3],
-            pbuf.buffer,
-        ];
-        let infos: Vec<vk::DescriptorBufferInfo> = handles
-            .iter()
-            .map(|&buffer| vk::DescriptorBufferInfo {
-                buffer,
-                offset: 0,
-                range: vk::WHOLE_SIZE,
-            })
-            .collect();
-        let writes: Vec<vk::WriteDescriptorSet> = (0..7u32)
-            .map(|i| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.desc_set)
-                    .dst_binding(i)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .buffer_info(std::slice::from_ref(&infos[i as usize]))
-            })
-            .collect();
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    pub fn upload(&mut self, t: &Tensor) -> Result<DevTensor> {
+        let data = t.as_f32()?;
+        let (id, buf) = self.new_slot(data.len())?;
         unsafe {
-            self.device
-                .reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| verr("reset command buffer", e))?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device
-                .begin_command_buffer(self.cmd, &begin)
-                .map_err(|e| verr("begin command buffer", e))?;
-            self.device
-                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.device.cmd_bind_descriptor_sets(
-                self.cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipe_layout,
-                0,
-                &[self.desc_set],
-                &[],
-            );
-            self.device.cmd_dispatch(self.cmd, groups as u32, 1, 1);
-            self.device
-                .end_command_buffer(self.cmd)
-                .map_err(|e| verr("end command buffer", e))?;
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.cmd));
-            self.device
-                .queue_submit(self.queue, &[submit], self.fence)
-                .map_err(|e| verr("queue submit", e))?;
-            self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| verr("wait for fence", e))?;
-            self.device
-                .reset_fences(&[self.fence])
-                .map_err(|e| verr("reset fence", e))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, buf.mapped, data.len() * 4);
         }
-        let mut result = Vec::with_capacity(out_lens.len());
-        for (i, &n) in out_lens.iter().enumerate() {
-            let mut v = vec![0f32; n];
-            unsafe {
-                std::ptr::copy_nonoverlapping(out_bufs[i].mapped as *const f32, v.as_mut_ptr(), n);
+        self.stats.uploads += 1;
+        Ok(self.handle(id, t.shape.clone()))
+    }
+
+    /// Copy a device tensor to host memory. Flushes the open batch first so the
+    /// buffer holds the results of all recorded dispatches.
+    pub fn download(&mut self, t: &DevTensor) -> Result<Tensor> {
+        let s = self.slot(t)?;
+        self.flush()?;
+        let mut v = vec![0f32; s.elems];
+        unsafe {
+            std::ptr::copy_nonoverlapping(s.buf.mapped as *const f32, v.as_mut_ptr(), s.elems);
+        }
+        self.stats.downloads += 1;
+        Tensor::new_f32(t.shape.clone(), v)
+    }
+
+    /// New owning handle for the same buffer under `shape` (no data copy).
+    pub fn view(&mut self, t: &DevTensor, shape: Vec<usize>) -> Result<DevTensor> {
+        let elems: usize = shape.iter().product();
+        let s = self.slot(t)?;
+        if elems != s.elems {
+            return Err(Error::backend(format!(
+                "view shape {shape:?} has {elems} elems, tensor {} has {}",
+                t.id, s.elems
+            )));
+        }
+        let slot = self.slots.get_mut(&t.id).expect("slot checked");
+        slot.refs += 1;
+        Ok(self.handle(t.id, shape))
+    }
+
+    /// Remove a slot unconditionally (rollback of a partially created launch).
+    pub(crate) fn drop_slot(&mut self, id: u64) {
+        if let Some(slot) = self.slots.remove(&id) {
+            if self.batch_open {
+                self.pending_free.push(slot.buf);
+            } else {
+                self.free_bufs.push(slot.buf);
             }
-            result.push(v);
         }
-        Ok(result)
+    }
+
+    /// Drop one owning reference; the buffer returns to the pool at zero.
+    pub fn release(&mut self, t: DevTensor) {
+        if t.owner != self.owner {
+            return;
+        }
+        let Some(slot) = self.slots.get_mut(&t.id) else {
+            return;
+        };
+        if slot.refs > 1 {
+            slot.refs -= 1;
+            return;
+        }
+        let slot = self.slots.remove(&t.id).expect("slot present");
+        if self.batch_open {
+            self.pending_free.push(slot.buf);
+        } else {
+            self.free_bufs.push(slot.buf);
+        }
     }
 }
+
+/// Maximum descriptor sets a single batch may record before it is submitted.
+pub(crate) const MAX_SETS: u32 = 64;
