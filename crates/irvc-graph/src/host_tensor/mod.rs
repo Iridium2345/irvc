@@ -1,9 +1,12 @@
 //! Host tensor math ops (ints, comparisons, casts, range, where, cumsum, scatter).
 
-use irvc_core::{
-    Error, MultiIndex, Result, Tensor, TensorData, broadcast_shape, broadcast_strides, flat_index,
-    strides,
-};
+mod range;
+mod select;
+
+pub use range::range;
+pub use select::{compare, where_sel};
+
+use irvc_core::{Error, MultiIndex, Result, Tensor, TensorData, flat_index, strides};
 
 use crate::host_ops::norm_axis;
 
@@ -62,150 +65,11 @@ pub fn cast(t: &Tensor, to: i64) -> Result<Tensor> {
     Ok(Tensor { shape, data: out })
 }
 
-fn int_scalar(t: &Tensor) -> Result<i64> {
-    let v = t.to_i64_vec()?;
-    v.first()
-        .copied()
-        .ok_or_else(|| Error::shape("expected scalar int tensor"))
-}
-
-pub fn range(start: &Tensor, limit: &Tensor, delta: &Tensor) -> Result<Tensor> {
-    match (&start.data, &limit.data, &delta.data) {
-        (TensorData::F32(s), TensorData::F32(l), TensorData::F32(d)) => {
-            let (s, l, d) = (s[0], l[0], d[0]);
-            if d == 0.0 {
-                return Err(Error::params("Range: delta is 0"));
-            }
-            let n = ((l - s) / d).ceil().max(0.0) as usize;
-            let vals: Vec<f32> = (0..n).map(|i| s + i as f32 * d).collect();
-            Tensor::new_f32(vec![n], vals)
-        }
-        _ => {
-            let s = int_scalar(start)?;
-            let l = int_scalar(limit)?;
-            let d = int_scalar(delta)?;
-            if d == 0 {
-                return Err(Error::params("Range: delta is 0"));
-            }
-            let n = if d > 0 {
-                if l <= s {
-                    0
-                } else {
-                    ((l - s + d - 1) / d) as usize
-                }
-            } else if l >= s {
-                0
-            } else {
-                ((s - l + (-d) - 1) / (-d)) as usize
-            };
-            let vals: Vec<i64> = (0..n).map(|i| s + i as i64 * d).collect();
-            if matches!(start.data, TensorData::I32(_)) {
-                Tensor::new_i32(vec![n], vals.iter().map(|&v| v as i32).collect())
-            } else {
-                Tensor::new_i64(vec![n], vals)
-            }
-        }
-    }
-}
-
-pub fn where_sel(cond: &Tensor, x: &Tensor, y: &Tensor) -> Result<Tensor> {
-    let cx = broadcast_shape(&cond.shape, &x.shape)?;
-    let out_shape = broadcast_shape(&cx, &y.shape)?;
-    let cst = broadcast_strides(&cond.shape, &out_shape)?;
-    let xst = broadcast_strides(&x.shape, &out_shape)?;
-    let yst = broadcast_strides(&y.shape, &out_shape)?;
-    let cvals: Vec<bool> = match &cond.data {
-        TensorData::Bool(v) => v.clone(),
-        TensorData::I64(v) => v.iter().map(|&x| x != 0).collect(),
-        TensorData::I32(v) => v.iter().map(|&x| x != 0).collect(),
-        _ => return Err(Error::shape("where: condition must be bool or int")),
-    };
-    let total: usize = out_shape.iter().product();
-    let mut map_c = Vec::with_capacity(total);
-    let mut map_x = Vec::with_capacity(total);
-    let mut map_y = Vec::with_capacity(total);
-    for idx in MultiIndex::new(&out_shape) {
-        map_c.push(flat_index(&idx, &cst));
-        map_x.push(flat_index(&idx, &xst));
-        map_y.push(flat_index(&idx, &yst));
-    }
-    macro_rules! pick {
-        ($variant:ident) => {{
-            let TensorData::$variant(xv) = &x.data else {
-                return Err(Error::shape("where: x/y dtype mismatch"));
-            };
-            let TensorData::$variant(yv) = &y.data else {
-                return Err(Error::shape("where: x/y dtype mismatch"));
-            };
-            let out: Vec<_> = (0..total)
-                .map(|i| {
-                    if cvals[map_c[i]] {
-                        xv[map_x[i]]
-                    } else {
-                        yv[map_y[i]]
-                    }
-                })
-                .collect();
-            Tensor {
-                shape: out_shape.clone(),
-                data: TensorData::$variant(out),
-            }
-        }};
-    }
-    Ok(match &x.data {
-        TensorData::F32(_) => pick!(F32),
-        TensorData::I64(_) => pick!(I64),
-        TensorData::I32(_) => pick!(I32),
-        TensorData::Bool(_) => pick!(Bool),
-        TensorData::U8(_) => pick!(U8),
-    })
-}
-
-pub fn compare(op: CmpOp, a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    let out_shape = broadcast_shape(&a.shape, &b.shape)?;
-    let ast = broadcast_strides(&a.shape, &out_shape)?;
-    let bst = broadcast_strides(&b.shape, &out_shape)?;
-    let total: usize = out_shape.iter().product();
-    let mut map_a = Vec::with_capacity(total);
-    let mut map_b = Vec::with_capacity(total);
-    for idx in MultiIndex::new(&out_shape) {
-        map_a.push(flat_index(&idx, &ast));
-        map_b.push(flat_index(&idx, &bst));
-    }
-    let out: Vec<bool> = match (&a.data, &b.data) {
-        (TensorData::F32(av), TensorData::F32(bv)) => (0..total)
-            .map(|i| {
-                let (x, y) = (av[map_a[i]], bv[map_b[i]]);
-                match op {
-                    CmpOp::Equal => x == y,
-                    CmpOp::Less => x < y,
-                    CmpOp::Greater => x > y,
-                }
-            })
-            .collect(),
-        _ => {
-            let av = a.to_i64_vec()?;
-            let bv = b.to_i64_vec()?;
-            (0..total)
-                .map(|i| {
-                    let (x, y) = (av[map_a[i]], bv[map_b[i]]);
-                    match op {
-                        CmpOp::Equal => x == y,
-                        CmpOp::Less => x < y,
-                        CmpOp::Greater => x > y,
-                    }
-                })
-                .collect()
-        }
-    };
-    Tensor::new_bool(out_shape, out)
-}
-
 /// Integer binary ops (Add/Sub/Mul/Div/Mod/Pow) with ONNX broadcast.
 pub fn int_binary(op: &str, a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    let out_shape = broadcast_shape(&a.shape, &b.shape)?;
-    let ast = broadcast_strides(&a.shape, &out_shape)?;
-    let bst = broadcast_strides(&b.shape, &out_shape)?;
+    let out_shape = irvc_core::broadcast_shape(&a.shape, &b.shape)?;
+    let ast = irvc_core::broadcast_strides(&a.shape, &out_shape)?;
+    let bst = irvc_core::broadcast_strides(&b.shape, &out_shape)?;
     let total: usize = out_shape.iter().product();
     let av = a.to_i64_vec()?;
     let bv = b.to_i64_vec()?;

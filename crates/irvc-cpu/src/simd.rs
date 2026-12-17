@@ -7,7 +7,17 @@ use crate::math;
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]
+mod avx2_math;
+#[cfg(target_arch = "x86_64")]
+mod avx2_ops;
+#[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(target_arch = "x86_64")]
+mod avx512_math;
+#[cfg(target_arch = "x86_64")]
+mod avx512_ops;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod elem_tests;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 
@@ -102,16 +112,87 @@ pub fn binary_apply(op: BinaryOp, a: &[f32], b: &[f32], out: &mut [f32]) {
     }
 }
 
-/// `out = a op b` where `b` is scalar.
+/// `out = op(a, b)` where `b` is scalar.
 pub fn binary_scalar(op: BinaryOp, a: &[f32], b: f32, out: &mut [f32]) {
     let n = out.len().min(a.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if scalar_rhs_fast(op, b) {
+            if n >= 16 && is_x86_feature_detected!("avx512f") {
+                // SAFETY: feature checked above; slices are in bounds.
+                unsafe { avx512_ops::binary_scalar(op, &a[..n], b, &mut out[..n]) };
+                return;
+            }
+            if n >= 8 && is_x86_feature_detected!("avx2") {
+                // SAFETY: feature checked above; slices are in bounds.
+                unsafe { avx2_ops::binary_scalar(op, &a[..n], b, &mut out[..n]) };
+                return;
+            }
+        }
+    }
     for i in 0..n {
         out[i] = scalar_binary(op, a[i], b);
     }
 }
 
+/// `out = op(a, b)` where `a` is scalar.
+pub fn binary_scalar_left(op: BinaryOp, a: f32, b: &[f32], out: &mut [f32]) {
+    let n = out.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+        ) {
+            if n >= 16 && is_x86_feature_detected!("avx512f") {
+                // SAFETY: feature checked above; slices are in bounds.
+                unsafe { avx512_ops::binary_scalar_left(op, a, &b[..n], &mut out[..n]) };
+                return;
+            }
+            if n >= 8 && is_x86_feature_detected!("avx2") {
+                // SAFETY: feature checked above; slices are in bounds.
+                unsafe { avx2_ops::binary_scalar_left(op, a, &b[..n], &mut out[..n]) };
+                return;
+            }
+        }
+    }
+    for i in 0..n {
+        out[i] = scalar_binary(op, a, b[i]);
+    }
+}
+
+/// Operations a SIMD tier reproduces bit-exactly for a scalar right operand.
+fn scalar_rhs_fast(op: BinaryOp, b: f32) -> bool {
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => true,
+        BinaryOp::Pow => matches!(b, 0.0 | 0.5 | 1.0 | 2.0),
+        BinaryOp::Mod => false,
+    }
+}
+
+/// Sum of all elements.
+pub fn sum(a: &[f32]) -> f32 {
+    let n = a.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 16 && is_x86_feature_detected!("avx512f") {
+            // SAFETY: feature checked above; slice is in bounds.
+            return unsafe { avx512_ops::sum(&a[..n]) };
+        }
+        if n >= 8 && is_x86_feature_detected!("avx2") {
+            // SAFETY: feature checked above; slice is in bounds.
+            return unsafe { avx2_ops::sum(&a[..n]) };
+        }
+    }
+    let mut acc = 0.0f32;
+    for &v in a {
+        acc += v;
+    }
+    acc
+}
+
 #[inline]
-fn scalar_binary(op: BinaryOp, x: f32, y: f32) -> f32 {
+pub(crate) fn scalar_binary(op: BinaryOp, x: f32, y: f32) -> f32 {
     match op {
         BinaryOp::Add => x + y,
         BinaryOp::Sub => x - y,
@@ -148,7 +229,7 @@ pub fn unary_apply(op: UnaryOp, a: &[f32], out: &mut [f32]) {
     let n = out.len().min(a.len());
     #[cfg(target_arch = "x86_64")]
     {
-        let fast = matches!(op, UnaryOp::Neg | UnaryOp::Relu | UnaryOp::LeakyRelu(_));
+        let fast = !matches!(op, UnaryOp::Sin);
         if fast {
             if n >= 16 && is_x86_feature_detected!("avx512f") {
                 // SAFETY: feature checked above; slices are in bounds.

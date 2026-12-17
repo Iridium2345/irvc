@@ -5,6 +5,7 @@
 
 use irvc_backend::{BinaryOp, UnaryOp};
 
+use super::avx2_math::{verf, vexp, vsigmoid, vtanh};
 use super::{scalar_binary, scalar_unary};
 
 #[inline]
@@ -124,6 +125,12 @@ pub(super) unsafe fn unary(op: UnaryOp, a: &[f32], out: &mut [f32]) {
             UnaryOp::LeakyRelu(x) => _mm256_set1_ps(x),
             _ => _mm256_set1_ps(0.0),
         };
+        if matches!(op, UnaryOp::Sin) {
+            for i in 0..n {
+                out[i] = scalar_unary(op, a[i]);
+            }
+            return;
+        }
         let mut i = 0usize;
         while i + 8 <= n {
             let av = _mm256_loadu_ps(a.as_ptr().add(i));
@@ -134,7 +141,12 @@ pub(super) unsafe fn unary(op: UnaryOp, a: &[f32], out: &mut [f32]) {
                     let mask = _mm256_cmp_ps::<_CMP_LT_OQ>(av, zero);
                     _mm256_blendv_ps(av, _mm256_mul_ps(av, alpha), mask)
                 }
-                _ => unreachable!("unary_avx2 only handles Neg/Relu/LeakyRelu"),
+                UnaryOp::Exp => vexp(av),
+                UnaryOp::Sqrt => _mm256_sqrt_ps(av),
+                UnaryOp::Erf => verf(av),
+                UnaryOp::Tanh => vtanh(av),
+                UnaryOp::Sigmoid => vsigmoid(av),
+                UnaryOp::Sin => unreachable!("Sin returns before the vector loop"),
             };
             _mm256_storeu_ps(out.as_mut_ptr().add(i), r);
             i += 8;

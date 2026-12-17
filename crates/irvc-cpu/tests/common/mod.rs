@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+pub mod elem;
+
 use irvc_backend::{ConvAttr, ConvTransposeAttr};
 use irvc_core::Tensor;
 use irvc_cpu::conv::{conv, conv_transpose};

@@ -46,6 +46,10 @@ where
     pool::run_parts(out, rows_per * row, row, rows_per, &f);
 }
 
+/// Smallest partition worth a worker-pool submission: below this the ~45 us
+/// dispatch latency exceeds the single-thread SIMD work.
+pub const PAR_MIN_ELEMS: usize = 1 << 18;
+
 /// Run `f(offset, partition)` over contiguous partitions of `out` in parallel.
 pub fn par_parts<F>(out: &mut [f32], f: F)
 where
@@ -55,7 +59,7 @@ where
         return;
     }
     let nt = threads().min(out.len());
-    if nt <= 1 || out.len() < 8192 {
+    if nt <= 1 || out.len() < PAR_MIN_ELEMS {
         f(0, out);
         return;
     }

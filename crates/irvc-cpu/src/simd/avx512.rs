@@ -2,6 +2,7 @@
 
 use irvc_backend::{BinaryOp, UnaryOp};
 
+use super::avx512_math::{verf, vexp, vsigmoid, vtanh};
 use super::{scalar_binary, scalar_unary};
 
 #[target_feature(enable = "avx512f")]
@@ -109,6 +110,12 @@ pub(super) unsafe fn unary(op: UnaryOp, a: &[f32], out: &mut [f32]) {
             UnaryOp::LeakyRelu(x) => _mm512_set1_ps(x),
             _ => _mm512_set1_ps(0.0),
         };
+        if matches!(op, UnaryOp::Sin) {
+            for i in 0..n {
+                out[i] = scalar_unary(op, a[i]);
+            }
+            return;
+        }
         let mut i = 0usize;
         while i + 16 <= n {
             let av = _mm512_loadu_ps(a.as_ptr().add(i));
@@ -119,7 +126,12 @@ pub(super) unsafe fn unary(op: UnaryOp, a: &[f32], out: &mut [f32]) {
                     let mask = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(av, zero);
                     _mm512_mask_blend_ps(mask, av, _mm512_mul_ps(av, alpha))
                 }
-                _ => unreachable!("unary_avx512 only handles Neg/Relu/LeakyRelu"),
+                UnaryOp::Exp => vexp(av),
+                UnaryOp::Sqrt => _mm512_sqrt_ps(av),
+                UnaryOp::Erf => verf(av),
+                UnaryOp::Tanh => vtanh(av),
+                UnaryOp::Sigmoid => vsigmoid(av),
+                UnaryOp::Sin => unreachable!("Sin returns before the vector loop"),
             };
             _mm512_storeu_ps(out.as_mut_ptr().add(i), r);
             i += 16;
