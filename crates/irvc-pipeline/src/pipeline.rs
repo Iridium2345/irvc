@@ -134,13 +134,22 @@ impl OfflinePipeline {
         let original_length = wav_main.len();
         let pad_main = sr as usize * PAD_SECONDS;
 
-        let t = Instant::now();
-        let feats_raw = self.run_features(&wav_main, backends.features, sr)?;
-        let features_ms = ms_since(t);
-
-        let t = Instant::now();
-        let (mut pitch, mut pitchf) = self.run_f0(&wav_main, backends.f0, sr)?;
-        let f0_ms = ms_since(t);
+        let (feats_res, f0_res) = std::thread::scope(|s| {
+            let f = s.spawn(|| {
+                let t = Instant::now();
+                let r = self.run_features(&wav_main, backends.features, sr);
+                (r, ms_since(t))
+            });
+            let t = Instant::now();
+            let f0 = self.run_f0(&wav_main, backends.f0, sr);
+            let f0_ms = ms_since(t);
+            let (feats, features_ms) = f.join().expect("features stage thread panicked");
+            ((feats, features_ms), (f0, f0_ms))
+        });
+        let (feats_raw, features_ms) = feats_res;
+        let feats_raw = feats_raw?;
+        let (f0_out, f0_ms) = f0_res;
+        let (mut pitch, mut pitchf) = f0_out?;
 
         let t_len = feats_raw.len() / self.meta.feature_dim;
         let mut feats = feats_raw;
