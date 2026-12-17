@@ -1,17 +1,16 @@
 //! Stage parity tests against golden fixtures (contentvec, generator).
 
-use std::collections::HashMap;
+mod common;
 
+use std::collections::HashMap;
+use std::path::Path;
+
+use common::{generator_feeds, golden, protect_feats};
 use irvc_core::{Result, Tensor};
 use irvc_cpu::CpuBackend;
 use irvc_graph::Graph;
 use irvc_pipeline::metrics::{max_abs_diff, pearson_r, snr_db};
-use irvc_pipeline::{fixtures_dir, model_dir, npy, require, share_dir};
-
-fn golden(name: &str) -> Option<Tensor> {
-    let p = fixtures_dir().join(name);
-    require(&p).map(|p| npy::load_npy(&p).expect("load npy"))
-}
+use irvc_pipeline::{fixtures_dir, model_dir, require, share_dir};
 
 fn feed_f32(shape: Vec<usize>, data: Vec<f32>) -> Tensor {
     Tensor::new_f32(shape, data).expect("tensor")
@@ -62,18 +61,6 @@ fn stage_contentvec_parity() -> Result<()> {
     Ok(())
 }
 
-fn protect_feats(feats: &[f32], pitchf: &[f32], protect: f32) -> Vec<f32> {
-    let t = pitchf.len();
-    let mut out = feats.to_vec();
-    for i in 0..t {
-        let m = if pitchf[i] > 0.0 { 1.0 } else { protect };
-        for d in 0..768 {
-            out[i * 768 + d] *= m;
-        }
-    }
-    out
-}
-
 #[test]
 #[ignore = "requires golden fixtures and models"]
 fn stage_generator_parity() -> Result<()> {
@@ -88,39 +75,21 @@ fn stage_generator_parity() -> Result<()> {
     let rnd = golden("rnd.npy").expect("rnd.npy");
     let ref_out = golden("out_pre_rms.npy").expect("out_pre_rms.npy");
     let t_len = feats.shape[0];
-    let protect = 0.33f32;
     let feats_v = feats.as_f32()?;
     let pitchf_v = pitchf.as_f32()?;
-    let protected = protect_feats(feats_v, pitchf_v, protect);
+    let protected = protect_feats(feats_v, pitchf_v, 0.33f32);
     let g = Graph::from_file(&model, 42)?;
-    let mut feeds = HashMap::new();
-    feeds.insert(
-        "phone".to_string(),
-        feed_f32(vec![1, t_len, 768], protected),
-    );
-    feeds.insert(
-        "phone_lengths".to_string(),
-        Tensor::new_i64(vec![1], vec![t_len as i64])?,
-    );
-    feeds.insert(
-        "pitch".to_string(),
-        Tensor::new_i64(vec![1, t_len], pitch.as_i64()?.to_vec())?,
-    );
-    feeds.insert(
-        "pitchf".to_string(),
-        feed_f32(vec![1, t_len], pitchf_v.to_vec()),
-    );
-    feeds.insert("ds".to_string(), Tensor::new_i64(vec![1], vec![0])?);
-    feeds.insert(
-        "rnd".to_string(),
-        feed_f32(vec![1, 192, t_len], rnd.as_f32()?.to_vec()),
-    );
+    let feeds = generator_feeds(t_len, protected, &pitch, pitchf_v, &rnd)?;
     let t = std::time::Instant::now();
     let out = g.run(&feeds, &CpuBackend)?;
     eprintln!("generator run {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
     let audio = out.get("audio").expect("audio output");
     let av = audio.as_f32()?;
     eprintln!("audio shape={:?} (len {})", audio.shape, av.len());
+    verify_generator_audio(av, &ref_out)
+}
+
+fn verify_generator_audio(av: &[f32], ref_out: &Tensor) -> Result<()> {
     let pad = 120000usize;
     let n_out = ref_out.numel();
     assert!(
@@ -161,19 +130,7 @@ fn stage_resample_parity() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires golden fixtures and models"]
-fn stage_rmvpe_parity() -> Result<()> {
-    let model = share_dir().join("rmvpe.onnx");
-    let Some(model) = require(&model) else {
-        eprintln!("skip: rmvpe model missing");
-        return Ok(());
-    };
-    let basis_path = fixtures_dir().join("mel_basis_htk.npy");
-    let basis = irvc_pipeline::mel::load_basis(&basis_path)?;
-    let wav40p = golden("wav_40k_padded.npy").expect("wav_40k_padded.npy");
-    let ref_pitchf = golden("pitchf.npy").expect("pitchf.npy");
-    let ref_pitch = golden("pitch.npy").expect("pitch.npy");
+fn rmvpe_pitch(model: &Path, basis: &[f32], wav40p: &Tensor) -> Result<(Vec<f32>, Vec<i64>)> {
     let t = std::time::Instant::now();
     let wav16 = irvc_pipeline::resample::resample(wav40p.as_f32()?, 40000, 16000)?;
     eprintln!(
@@ -182,12 +139,12 @@ fn stage_rmvpe_parity() -> Result<()> {
         t.elapsed().as_secs_f64() * 1000.0
     );
     let t = std::time::Instant::now();
-    let (mel, n_frames) = irvc_pipeline::mel::log_mel(&wav16, &basis)?;
+    let (mel, n_frames) = irvc_pipeline::mel::log_mel(&wav16, basis)?;
     eprintln!(
         "rmvpe mel: frames={n_frames} in {:.1}ms",
         t.elapsed().as_secs_f64() * 1000.0
     );
-    let g = Graph::from_file(&model, 42)?;
+    let g = Graph::from_file(model, 42)?;
     let t = std::time::Instant::now();
     let f0 = irvc_pipeline::f0::run_rmvpe(&g, &CpuBackend, &mel, n_frames)?;
     eprintln!(
@@ -199,6 +156,15 @@ fn stage_rmvpe_parity() -> Result<()> {
     let pitchf = irvc_pipeline::f0::interp_uniform(&f0, pitch_len);
     let pitchf = irvc_pipeline::f0::median_filter3(&pitchf);
     let pitch = irvc_pipeline::f0::quantize_pitch(&pitchf, 0);
+    Ok((pitchf, pitch))
+}
+
+fn verify_rmvpe(
+    pitchf: &[f32],
+    pitch: &[i64],
+    ref_pitchf: &Tensor,
+    ref_pitch: &Tensor,
+) -> Result<()> {
     let tlen = ref_pitchf.numel();
     let pf = &pitchf[..tlen.min(pitchf.len())];
     let r = ref_pitchf.as_f32()?;
@@ -226,4 +192,21 @@ fn stage_rmvpe_parity() -> Result<()> {
         "rmvpe pitch integer frames must match golden"
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires golden fixtures and models"]
+fn stage_rmvpe_parity() -> Result<()> {
+    let model = share_dir().join("rmvpe.onnx");
+    let Some(model) = require(&model) else {
+        eprintln!("skip: rmvpe model missing");
+        return Ok(());
+    };
+    let basis_path = fixtures_dir().join("mel_basis_htk.npy");
+    let basis = irvc_pipeline::mel::load_basis(&basis_path)?;
+    let wav40p = golden("wav_40k_padded.npy").expect("wav_40k_padded.npy");
+    let ref_pitchf = golden("pitchf.npy").expect("pitchf.npy");
+    let ref_pitch = golden("pitch.npy").expect("pitch.npy");
+    let (pitchf, pitch) = rmvpe_pitch(&model, &basis, &wav40p)?;
+    verify_rmvpe(&pitchf, &pitch, &ref_pitchf, &ref_pitch)
 }

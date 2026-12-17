@@ -14,6 +14,7 @@ use irvc_onnx::{
     AttrValue, AttributeProto, GraphProto, ModelProto, NodeProto, TensorProto, ValueInfoProto,
 };
 use irvc_vulkan::VulkanBackend;
+use irvc_vulkan::vk::VkStats;
 
 fn init_f32(name: &str, dims: Vec<i64>, data: &[f32]) -> TensorProto {
     // Deterministic weights.
@@ -54,41 +55,37 @@ fn node(
     }
 }
 
+fn conv_node(name: &str, inputs: &[&str], outputs: &[&str]) -> NodeProto {
+    node(
+        name,
+        "Conv",
+        inputs,
+        outputs,
+        vec![
+            attr("pads", AttrValue::Ints(vec![1, 1])),
+            attr("strides", AttrValue::Ints(vec![1])),
+        ],
+    )
+}
+
 fn tiny_chain() -> ModelProto {
+    let nodes = vec![
+        conv_node("conv1", &["x", "w1", "b1"], &["h1"]),
+        node(
+            "act",
+            "LeakyRelu",
+            &["h1"],
+            &["h2"],
+            vec![attr("alpha", AttrValue::Float(0.1))],
+        ),
+        conv_node("conv2", &["h2", "w2", "b2"], &["y"]),
+    ];
     ModelProto {
         ir_version: 7,
         opset: 17,
         graph: GraphProto {
             name: "residency_chain".to_string(),
-            nodes: vec![
-                node(
-                    "conv1",
-                    "Conv",
-                    &["x", "w1", "b1"],
-                    &["h1"],
-                    vec![
-                        attr("pads", AttrValue::Ints(vec![1, 1])),
-                        attr("strides", AttrValue::Ints(vec![1])),
-                    ],
-                ),
-                node(
-                    "act",
-                    "LeakyRelu",
-                    &["h1"],
-                    &["h2"],
-                    vec![attr("alpha", AttrValue::Float(0.1))],
-                ),
-                node(
-                    "conv2",
-                    "Conv",
-                    &["h2", "w2", "b2"],
-                    &["y"],
-                    vec![
-                        attr("pads", AttrValue::Ints(vec![1, 1])),
-                        attr("strides", AttrValue::Ints(vec![1])),
-                    ],
-                ),
-            ],
+            nodes,
             initializers: vec![
                 init_f32("w1", vec![6, 3, 3], &[]),
                 init_f32("b1", vec![6], &[]),
@@ -113,6 +110,53 @@ fn x_tensor() -> Tensor {
     Tensor::new_f32(vec![1, 3, 32], data).unwrap()
 }
 
+fn check_chain_parity(w: &[f32], g: &[f32]) {
+    assert_eq!(w.len(), g.len(), "output length");
+    let mad = w
+        .iter()
+        .zip(g)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(mad < 1e-4, "vulkan chain vs cpu max_abs_diff {mad}");
+}
+
+fn check_first_stats(s1: &VkStats) {
+    // 3 nodes => 3 dispatches; one host feed + 4 initializers uploaded once,
+    // only the single graph output downloaded.
+    assert_eq!(s1.dispatches, 3, "dispatches: {s1:?}");
+    assert_eq!(
+        s1.uploads, 5,
+        "uploads must be feed + initializers only: {s1:?}"
+    );
+    assert_eq!(
+        s1.downloads, 1,
+        "downloads must be graph outputs only: {s1:?}"
+    );
+    assert_eq!(
+        s1.batches, 1,
+        "all three nodes record into one batch: {s1:?}"
+    );
+}
+
+fn check_second_stats(s1: &VkStats, s2: &VkStats) {
+    // Second run: weights cached on device (no re-upload), pooled buffers and
+    // pipelines reused (no new vkBuffer/vkPipeline creation).
+    assert_eq!(s2.uploads, 6, "second run uploads only the feed: {s2:?}");
+    assert_eq!(s2.downloads, 2, "second run downloads its output: {s2:?}");
+    assert_eq!(
+        s2.dispatches, 6,
+        "second run dispatches 3 more nodes: {s2:?}"
+    );
+    assert_eq!(
+        s2.buffers_created, s1.buffers_created,
+        "buffers must be pooled across runs: {s2:?}"
+    );
+    assert!(
+        s2.buffer_reuses > s1.buffer_reuses,
+        "pool reuse expected: {s2:?}"
+    );
+}
+
 #[test]
 fn graph_run_keeps_tensors_device_resident() {
     let vk = match VulkanBackend::new() {
@@ -133,49 +177,14 @@ fn graph_run_keeps_tensors_device_resident() {
     let got = vk_graph.run(&feeds, &vk).expect("vk run");
     let w = want.get("y").unwrap().as_f32().unwrap();
     let g = got.get("y").unwrap().as_f32().unwrap();
-    assert_eq!(w.len(), g.len(), "output length");
-    let mad = w
-        .iter()
-        .zip(g)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(mad < 1e-4, "vulkan chain vs cpu max_abs_diff {mad}");
+    check_chain_parity(w, g);
 
     let s1 = vk.stats().expect("stats 1");
-    // 3 nodes => 3 dispatches; one host feed + 4 initializers uploaded once,
-    // only the single graph output downloaded.
-    assert_eq!(s1.dispatches, 3, "dispatches: {s1:?}");
-    assert_eq!(
-        s1.uploads, 5,
-        "uploads must be feed + initializers only: {s1:?}"
-    );
-    assert_eq!(
-        s1.downloads, 1,
-        "downloads must be graph outputs only: {s1:?}"
-    );
-    assert_eq!(
-        s1.batches, 1,
-        "all three nodes record into one batch: {s1:?}"
-    );
+    check_first_stats(&s1);
 
-    // Second run: weights cached on device (no re-upload), pooled buffers and
-    // pipelines reused (no new vkBuffer/vkPipeline creation).
     let _ = vk_graph.run(&feeds, &vk).expect("vk rerun");
     let s2 = vk.stats().expect("stats 2");
-    assert_eq!(s2.uploads, 6, "second run uploads only the feed: {s2:?}");
-    assert_eq!(s2.downloads, 2, "second run downloads its output: {s2:?}");
-    assert_eq!(
-        s2.dispatches, 6,
-        "second run dispatches 3 more nodes: {s2:?}"
-    );
-    assert_eq!(
-        s2.buffers_created, s1.buffers_created,
-        "buffers must be pooled across runs: {s2:?}"
-    );
-    assert!(
-        s2.buffer_reuses > s1.buffer_reuses,
-        "pool reuse expected: {s2:?}"
-    );
+    check_second_stats(&s1, &s2);
 }
 
 #[test]

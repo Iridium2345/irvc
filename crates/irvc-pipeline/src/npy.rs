@@ -9,7 +9,14 @@ pub fn load_npy(path: &Path) -> Result<Tensor> {
     parse_npy(&bytes)
 }
 
-pub fn parse_npy(bytes: &[u8]) -> Result<Tensor> {
+struct NpyHeader {
+    descr: String,
+    fortran: bool,
+    shape: Vec<usize>,
+    data_start: usize,
+}
+
+fn parse_header(bytes: &[u8]) -> Result<NpyHeader> {
     if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
         return Err(Error::parse("not an npy file"));
     }
@@ -27,7 +34,20 @@ pub fn parse_npy(bytes: &[u8]) -> Result<Tensor> {
     let descr = find_quoted(header, "'descr':")?;
     let fortran = header.contains("'fortran_order': True");
     let shape = find_shape(header)?;
-    let data = &bytes[hdr_start + hdr_len..];
+    Ok(NpyHeader {
+        descr,
+        fortran,
+        shape,
+        data_start: hdr_start + hdr_len,
+    })
+}
+
+pub fn parse_npy(bytes: &[u8]) -> Result<Tensor> {
+    let h = parse_header(bytes)?;
+    let descr = h.descr;
+    let fortran = h.fortran;
+    let shape = h.shape;
+    let data = &bytes[h.data_start..];
     let n: usize = shape.iter().product();
     match descr.as_str() {
         "<f4" | "|f4" | "f4" => {

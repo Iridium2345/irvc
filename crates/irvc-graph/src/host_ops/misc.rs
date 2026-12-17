@@ -2,20 +2,23 @@
 
 use irvc_core::{Error, Result, Tensor, TensorData};
 
+/// Per-channel parameters for inference-mode BatchNormalization.
+pub struct BatchNormParams<'a> {
+    pub scale: &'a Tensor,
+    pub bias: &'a Tensor,
+    pub mean: &'a Tensor,
+    pub var: &'a Tensor,
+    pub eps: f32,
+}
+
 /// Inference-mode BatchNormalization over the channel axis (rank >= 2).
-pub fn batch_norm(
-    x: &Tensor,
-    scale: &Tensor,
-    bias: &Tensor,
-    mean: &Tensor,
-    var: &Tensor,
-    eps: f32,
-) -> Result<Tensor> {
+pub fn batch_norm(x: &Tensor, params: &BatchNormParams<'_>) -> Result<Tensor> {
     let xv = x.as_f32()?;
-    let sv = scale.as_f32()?;
-    let bv = bias.as_f32()?;
-    let mv = mean.as_f32()?;
-    let vv = var.as_f32()?;
+    let sv = params.scale.as_f32()?;
+    let bv = params.bias.as_f32()?;
+    let mv = params.mean.as_f32()?;
+    let vv = params.var.as_f32()?;
+    let eps = params.eps;
     let c = sv.len();
     if bv.len() != c || mv.len() != c || vv.len() != c {
         return Err(Error::shape("batch_norm parameter length mismatch"));

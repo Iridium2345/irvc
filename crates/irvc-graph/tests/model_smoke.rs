@@ -95,6 +95,38 @@ fn smoke_rmvpe() {
     );
 }
 
+fn generator_feeds(tlen: usize) -> HashMap<String, Tensor> {
+    let phone: Vec<f32> = (0..tlen * 768)
+        .map(|i| ((i as f32) * 0.001).sin() * 0.1)
+        .collect();
+    let rnd: Vec<f32> = (0..192 * tlen)
+        .map(|i| ((i as f32) * 0.002).cos() * 0.1)
+        .collect();
+    let mut feeds = HashMap::new();
+    feeds.insert(
+        "phone".to_string(),
+        Tensor::new_f32(vec![1, tlen, 768], phone).unwrap(),
+    );
+    feeds.insert(
+        "phone_lengths".to_string(),
+        Tensor::new_i64(vec![1], vec![tlen as i64]).unwrap(),
+    );
+    feeds.insert(
+        "pitch".to_string(),
+        Tensor::new_i64(vec![1, tlen], vec![3; tlen]).unwrap(),
+    );
+    feeds.insert(
+        "pitchf".to_string(),
+        Tensor::new_f32(vec![1, tlen], vec![200.0; tlen]).unwrap(),
+    );
+    feeds.insert("ds".to_string(), Tensor::new_i64(vec![1], vec![0]).unwrap());
+    feeds.insert(
+        "rnd".to_string(),
+        Tensor::new_f32(vec![1, 192, tlen], rnd).unwrap(),
+    );
+    feeds
+}
+
 #[test]
 fn smoke_generator() {
     let Some(path) = find("linxi.onnx", model_dir()) else {
@@ -110,36 +142,7 @@ fn smoke_generator() {
         g.outputs
     );
     let tlen = 4usize;
-    let phone: Vec<f32> = (0..tlen * 768)
-        .map(|i| ((i as f32) * 0.001).sin() * 0.1)
-        .collect();
-    let pitch: Vec<i64> = vec![3; tlen];
-    let pitchf: Vec<f32> = vec![200.0; tlen];
-    let rnd: Vec<f32> = (0..192 * tlen)
-        .map(|i| ((i as f32) * 0.002).cos() * 0.1)
-        .collect();
-    let mut feeds = HashMap::new();
-    feeds.insert(
-        "phone".to_string(),
-        Tensor::new_f32(vec![1, tlen, 768], phone).unwrap(),
-    );
-    feeds.insert(
-        "phone_lengths".to_string(),
-        Tensor::new_i64(vec![1], vec![tlen as i64]).unwrap(),
-    );
-    feeds.insert(
-        "pitch".to_string(),
-        Tensor::new_i64(vec![1, tlen], pitch).unwrap(),
-    );
-    feeds.insert(
-        "pitchf".to_string(),
-        Tensor::new_f32(vec![1, tlen], pitchf).unwrap(),
-    );
-    feeds.insert("ds".to_string(), Tensor::new_i64(vec![1], vec![0]).unwrap());
-    feeds.insert(
-        "rnd".to_string(),
-        Tensor::new_f32(vec![1, 192, tlen], rnd).unwrap(),
-    );
+    let feeds = generator_feeds(tlen);
     let t = std::time::Instant::now();
     let out = g.run(&feeds, &CpuBackend).expect("run generator");
     let audio = out.get("audio").expect("audio");

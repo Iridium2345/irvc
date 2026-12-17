@@ -8,6 +8,7 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release
 cargo test                       # fast unit tests (no models)
 cargo test -- --ignored          # golden/parity tests (need models, see env)
+cargo test -p irvc-core --test scale_limits   # scale-limit gate (included in cargo test)
 ```
 
 Golden tests need:
@@ -19,7 +20,7 @@ Golden tests need:
 
 - Code, comments, logs, errors: English. Docs (`docs/*.md`): Chinese.
 - No silent fallbacks: missing config/model/weights or unavailable backend → explicit error.
-- Scale limits: file ≤ 250 lines, function ≤ 50 lines, parameters ≤ 5 (structures/builders when exceeded).
+- Scale limits (enforced by the `scale_limits` gate test): file ≤ 250 lines, function ≤ 50 lines, parameters ≤ 5 excluding the `self` receiver (structures/builders when exceeded).
 - No ONNX Runtime / wgpu / IREE / OpenVINO dependencies: weights are read from `.onnx` initializers with the in-tree protobuf wire parser.
 - Backend boundaries live in `crates/irvc-backend`; CPU kernels in `crates/irvc-cpu`; Vulkan kernels in `crates/irvc-vulkan`.
 - Tests must fail when the property under test fails (no vacuous assertions).

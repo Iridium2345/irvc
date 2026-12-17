@@ -110,23 +110,31 @@ pub fn int_binary(op: &str, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     }
 }
 
-fn cumsum_accumulate<T: Copy + Default + std::ops::Add<Output = T> + PartialEq>(
-    src: &[T],
-    out: &mut [T],
+struct CumsumLayout {
     outer: usize,
     depth: usize,
     inner: usize,
     exclusive: bool,
     reverse: bool,
+}
+
+fn cumsum_accumulate<T: Copy + Default + std::ops::Add<Output = T> + PartialEq>(
+    src: &[T],
+    out: &mut [T],
+    spec: &CumsumLayout,
 ) {
     let zero = T::default();
-    for o in 0..outer {
-        for i in 0..inner {
+    for o in 0..spec.outer {
+        for i in 0..spec.inner {
             let mut acc = zero;
-            for step in 0..depth {
-                let d = if reverse { depth - 1 - step } else { step };
-                let idx = (o * depth + d) * inner + i;
-                if exclusive {
+            for step in 0..spec.depth {
+                let d = if spec.reverse {
+                    spec.depth - 1 - step
+                } else {
+                    step
+                };
+                let idx = (o * spec.depth + d) * spec.inner + i;
+                if spec.exclusive {
                     out[idx] = acc;
                     acc = acc + src[idx];
                 } else {
@@ -142,18 +150,22 @@ fn cumsum_accumulate<T: Copy + Default + std::ops::Add<Output = T> + PartialEq>(
 pub fn cumsum(t: &Tensor, axis: i64, exclusive: bool, reverse: bool) -> Result<Tensor> {
     let rank = t.rank();
     let ax = norm_axis(axis, rank)?;
-    let outer: usize = t.shape[..ax].iter().product();
-    let depth = t.shape[ax];
-    let inner: usize = t.shape[ax + 1..].iter().product();
+    let spec = CumsumLayout {
+        outer: t.shape[..ax].iter().product(),
+        depth: t.shape[ax],
+        inner: t.shape[ax + 1..].iter().product(),
+        exclusive,
+        reverse,
+    };
     let data = match &t.data {
         TensorData::F32(v) => {
             let mut out = vec![0.0f32; v.len()];
-            cumsum_accumulate(v, &mut out, outer, depth, inner, exclusive, reverse);
+            cumsum_accumulate(v, &mut out, &spec);
             TensorData::F32(out)
         }
         TensorData::I64(v) => {
             let mut out = vec![0i64; v.len()];
-            cumsum_accumulate(v, &mut out, outer, depth, inner, exclusive, reverse);
+            cumsum_accumulate(v, &mut out, &spec);
             TensorData::I64(out)
         }
         other => {

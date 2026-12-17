@@ -47,7 +47,7 @@ WAV (tgt_sr)
 - 关键 kernel：共享微瓦片核（`kernels/`）：一次 kernel 计算 `C[r,j] += Σ_{g,t} A[r,g,t]*B[g,t,j]`，A/B 的行、组、抽头、列步长由调用方给出，输出按 8x32（AVX-512）或 4x16（AVX2）分块，标量层作为参考实现；`tile()` 校验步长跨度并把失败沿返回值上抛。
   - matmul/gemm：`gemm/product.rs` 按行块并行调用微瓦片；`gemm_transpose` 通过步长（不做整矩阵转置）；`[batch,1,k] x [k,n]` 广播单行批量折叠成一次稠密乘积，其余批量在批维并行。
   - conv1d：`conv/conv1d.rs` 把输出列拆成整宽内部块（直接在输入上按 dil/stride 取窗，无 im2col）与边缘面板（每 (batch,group) 打包一次的 im2col 行）。
-  - conv_transpose1d：`conv/conv_transpose1d.rs` + `conv/deconv_run.rs` 按 `l mod stride` 分解输出相位，抽头权重打包一次、输入零填充一次，逐相位用微瓦片并把结果交织写回输出。
+  - conv_transpose1d：`conv/conv_transpose1d.rs` + `conv/deconv1d.rs`（抽头/输入相位数据打包）+ `conv/deconv_run.rs` 按 `l mod stride` 分解输出相位，抽头权重打包一次、输入零填充一次，逐相位用微瓦片并把结果交织写回输出。
   - conv2d：`conv/conv2d.rs` + `conv/conv2d_panel.rs` 把每个 (batch,group) 的输出位置按 4M 元素上限分块打包 `K x chunk` 隐式 GEMM 面板（`K = cin_g*kh*kw`），权重行与面板交给微瓦片，按通道块并行写入互不重叠的连续输出行；有 bias 时先填列再 `beta=1`。
   - gru：`gru.rs` + `gru/step.rs` 把 `X W^T + b` 组织为一次稠密乘积（layout 1 先按 (t,batch) 重排输入行），时间递推的 `R · h` 走 `simd::gemv`（AVX-512/AVX2/标量三层，按行主序一次特性分派）；`linear_before_reset=false` 时为 `R_h · (r⊙h)` 单独一次 GEMV。
   - average_pool：`norm.rs` 的 `pool2x2` 快路径（kh=kw=sh=sw=2、pads 全 0，常数除数 4）与 `pool_general`（按 oh 预判有效输入行，分母只计有效元素）。
@@ -66,7 +66,7 @@ WAV (tgt_sr)
 | `irvc-backend` | `Backend` trait（算子签名、`device_exec()` 默认 `None`）、`DeviceExec` trait（18 个设备算子）+ `DevTensor` 句柄 + `PadSpec`/`SliceSpec`、`DEVICE_MAX_RANK`、`BackendKind` |
 | `irvc-cpu` | `CpuBackend`：AVX-512/AVX2/标量 kernel + 线程池 |
 | `irvc-vulkan` | `VulkanBackend`：ash 绑定、SPIR-V shader（17 个）、设备张量槽表 + 引用计数、缓冲池、管线/描述符池缓存、批量命令缓冲、`VkStats`、`Backend` 宿主包装 + `DeviceExec` 设备路径 |
-| `irvc-graph` | `Graph::from_onnx`、`Graph::run(feeds, backend)`；宿主算子实现；张量放置（`Host`/`Device`，`device.rs`：来源解析/路由/权重缓存/显式搬运，`device_data.rs`：数据搬运算子的设备计划与执行，`host_ops/plan.rs`：宿主与设备共用的形状计划与校验）；BN 折叠 |
+| `irvc-graph` | `Graph::from_onnx`、`Graph::run(feeds, backend)`；宿主算子实现；张量放置（`Host`/`Device`，`device/`：`value.rs` 值与来源解析、`ctx.rs` 设备上下文与权重/临时句柄缓存、`kernel.rs` 内核调度、`ops.rs` 放置规则与设备计划；`device_data.rs`：数据搬运算子的设备计划与执行，`host_ops/plan.rs`：宿主与设备共用的形状计划与校验）；`graph_run.rs` 运行循环/活性/输出收集与 `graph_host.rs` 宿主物化；`exec/` 按算子族分派（`meta`/`data`/`select`/`random`/`kernel`）；BN 折叠 |
 | `irvc-pipeline` | 音频（WAV 读写、重采样、反射填充、DC 阻断）、ContentVec/RMVPE/Generator 阶段封装、mel、F0 解码、中值滤波、Faiss IVFFlat 读取与检索、RMS/峰值后处理、参数与模型元数据读取 |
 | `irvc-cli` | `irvc-v2` 二进制：`convert`、`bench` |
 

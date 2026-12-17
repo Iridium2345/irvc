@@ -118,13 +118,7 @@ pub fn assert_same(what: &str, got: &[f32], want: &[f32], tol: f32) {
     }
 }
 
-pub fn ref_reduce(
-    op: ReduceOp,
-    x: &[f32],
-    shape: &[usize],
-    axes: &[usize],
-    keepdims: bool,
-) -> (Vec<usize>, Vec<f32>) {
+fn reduce_layout(shape: &[usize], axes: &[usize], keepdims: bool) -> (Vec<usize>, Vec<usize>) {
     let rank = shape.len();
     let mut is_red = vec![false; rank];
     for &a in axes {
@@ -142,6 +136,17 @@ pub fn ref_reduce(
             out_shape.push(shape[d]);
         }
     }
+    (kept, out_shape)
+}
+
+pub fn ref_reduce(
+    op: ReduceOp,
+    x: &[f32],
+    shape: &[usize],
+    axes: &[usize],
+    keepdims: bool,
+) -> (Vec<usize>, Vec<f32>) {
+    let (kept, out_shape) = reduce_layout(shape, axes, keepdims);
     let kept_shape: Vec<usize> = kept.iter().map(|&d| shape[d]).collect();
     let n_out = numel(&kept_shape).max(1);
     let mut sums = vec![0.0f64; n_out];

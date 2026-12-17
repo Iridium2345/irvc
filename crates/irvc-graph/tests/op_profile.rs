@@ -39,10 +39,7 @@ fn print_top(label: &str, timings: &[irvc_graph::OpTiming]) {
     }
 }
 
-#[test]
-#[ignore = "diagnostic profiling of slow nodes"]
-fn profile_models() {
-    let cpu = CpuBackend;
+fn profile_contentvec(cpu: &CpuBackend) {
     let cv = Graph::from_file(&share_dir().join("vec-768-layer-12.onnx"), 42).expect("contentvec");
     let n = 16_000usize;
     let data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.01).sin() * 0.1).collect();
@@ -51,9 +48,11 @@ fn profile_models() {
         "source".to_string(),
         Tensor::new_f32(vec![1, 1, n], data).unwrap(),
     );
-    let (_, t) = cv.run_profiled(&feeds, &cpu).expect("contentvec run");
+    let (_, t) = cv.run_profiled(&feeds, cpu).expect("contentvec run");
     print_top("contentvec 1s", &t);
+}
 
+fn profile_rmvpe(cpu: &CpuBackend) {
     let rmvpe = Graph::from_file(&share_dir().join("rmvpe.onnx"), 42).expect("rmvpe");
     let r_frames = 64usize;
     let r_in: Vec<f32> = (0..128 * r_frames)
@@ -64,11 +63,11 @@ fn profile_models() {
         "input".to_string(),
         Tensor::new_f32(vec![1, 128, r_frames], r_in).unwrap(),
     );
-    let (_, t) = rmvpe.run_profiled(&feeds, &cpu).expect("rmvpe run");
+    let (_, t) = rmvpe.run_profiled(&feeds, cpu).expect("rmvpe run");
     print_top("rmvpe T=64", &t);
+}
 
-    let generator = Graph::from_file(&model_dir().join("linxi.onnx"), 42).expect("generator");
-    let tlen = 34usize;
+fn generator_feeds(tlen: usize) -> HashMap<String, Tensor> {
     let phone: Vec<f32> = (0..tlen * 768)
         .map(|i| ((i as f32) * 0.001).sin() * 0.1)
         .collect();
@@ -97,6 +96,21 @@ fn profile_models() {
         "rnd".to_string(),
         Tensor::new_f32(vec![1, 192, tlen], rnd).unwrap(),
     );
-    let (_, t) = generator.run_profiled(&feeds, &cpu).expect("generator run");
+    feeds
+}
+
+fn profile_generator(cpu: &CpuBackend) {
+    let generator = Graph::from_file(&model_dir().join("linxi.onnx"), 42).expect("generator");
+    let feeds = generator_feeds(34);
+    let (_, t) = generator.run_profiled(&feeds, cpu).expect("generator run");
     print_top("generator T=34", &t);
+}
+
+#[test]
+#[ignore = "diagnostic profiling of slow nodes"]
+fn profile_models() {
+    let cpu = CpuBackend;
+    profile_contentvec(&cpu);
+    profile_rmvpe(&cpu);
+    profile_generator(&cpu);
 }

@@ -4,6 +4,7 @@ mod conv1d;
 mod conv2d;
 mod conv2d_panel;
 mod conv_transpose1d;
+mod deconv1d;
 mod deconv2d;
 mod deconv_run;
 

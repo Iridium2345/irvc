@@ -25,7 +25,16 @@ fn best_ms(reps: usize, mut f: impl FnMut()) -> f64 {
     best
 }
 
-fn bench_conv(cout: usize, cin: usize, h: usize, w: usize, k: usize, reps: usize) {
+struct ConvShape {
+    cout: usize,
+    cin: usize,
+    h: usize,
+    w: usize,
+    k: usize,
+}
+
+fn bench_conv(shape: ConvShape, reps: usize) {
+    let ConvShape { cout, cin, h, w, k } = shape;
     let mut seed = 0x1234_5678_u64 ^ (cout as u64 * 31 + h as u64 * 7 + w as u64);
     let x = Tensor::new_f32(vec![1, cin, h, w], lcg(&mut seed, cin * h * w)).unwrap();
     let wt = Tensor::new_f32(vec![cout, cin, k, k], lcg(&mut seed, cout * cin * k * k)).unwrap();
@@ -105,7 +114,7 @@ fn rmvpe_kernel_bench() {
         (256, 512, 4, 8, 1),
         (128, 256, 8, 16, 1),
     ] {
-        bench_conv(cout, cin, h, w, k, reps);
+        bench_conv(ConvShape { cout, cin, h, w, k }, reps);
     }
     for (c, h, w) in [
         (256, 4, 8),

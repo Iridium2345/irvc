@@ -41,13 +41,12 @@ pub(super) fn add_beta_c(out: &mut [f32], m: usize, n: usize, c: &Tensor, beta: 
         }
         return Ok(());
     }
-    add_broadcast(out, m, n, c, cv, beta)
+    add_broadcast(out, (m, n), c, cv, beta)
 }
 
 fn add_broadcast(
     out: &mut [f32],
-    m: usize,
-    n: usize,
+    dims: (usize, usize),
     c: &Tensor,
     cv: &[f32],
     beta: f32,
@@ -55,6 +54,7 @@ fn add_broadcast(
     if cv.is_empty() {
         return Err(Error::shape("gemm C operand is empty"));
     }
+    let (m, n) = dims;
     let bs = broadcast_strides(&c.shape, &[m, n])?;
     for mi in 0..m {
         for ni in 0..n {
