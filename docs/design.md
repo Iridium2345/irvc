@@ -42,8 +42,12 @@ WAV (tgt_sr)
 - 图优化（加载时一次性）：将 RMVPE 的 `Conv → BatchNormalization` 折叠为 Conv 权重/偏置（语义不变，误差仅浮点舍入）；不再做其他改写。
 
 ### 性能与并行
-- CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；按核分工的多线程（std 线程 + 分块）。
-- 关键 kernel：1D Conv/ConvTranspose（直接法/分块，通道 128/256/512）、2D Conv（RMVPE）、MatMul/Gemm、LayerNorm、Softmax、元素级。
+- CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；按行块分工的多线程（std 线程 + 分块，`par::task_rows` 决定每任务行数）。
+- 关键 kernel：共享微瓦片核（`kernels/`）：一次 kernel 计算 `C[r,j] += Σ_{g,t} A[r,g,t]*B[g,t,j]`，A/B 的行、组、抽头、列步长由调用方给出，输出按 8x32（AVX-512）或 4x16（AVX2）分块，标量层作为参考实现；`tile()` 校验步长跨度并把失败沿返回值上抛。
+  - matmul/gemm：`gemm/product.rs` 按行块并行调用微瓦片；`gemm_transpose` 通过步长（不做整矩阵转置）；`[batch,1,k] x [k,n]` 广播单行批量折叠成一次稠密乘积，其余批量在批维并行。
+  - conv1d：`conv/conv1d.rs` 把输出列拆成整宽内部块（直接在输入上按 dil/stride 取窗，无 im2col）与边缘面板（每 (batch,group) 打包一次的 im2col 行）。
+  - conv_transpose1d：`conv/conv_transpose1d.rs` + `conv/deconv_run.rs` 按 `l mod stride` 分解输出相位，抽头权重打包一次、输入零填充一次，逐相位用微瓦片并把结果交织写回输出。
+  - 2D Conv/ConvTranspose（RMVPE）、LayerNorm、Softmax、GRU、元素级：保持原直接实现。
 - Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant 传形状参数；工作组分块（tile）；缓冲持久化 + 按节点序号复用（不每节点重建）。
 - 阶段并行：`hybrid` 下 ContentVec 与 RMVPE 用两线程并行（输入互不依赖），Generator 用 Vulkan 执行。
 

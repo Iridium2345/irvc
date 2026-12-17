@@ -4,6 +4,7 @@ pub mod conv;
 pub mod elem;
 pub mod gemm;
 pub mod gru;
+pub mod kernels;
 pub mod math;
 pub mod norm;
 pub mod par;

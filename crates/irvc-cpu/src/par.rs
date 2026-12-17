@@ -9,6 +9,16 @@ pub fn threads() -> usize {
         .unwrap_or(1)
 }
 
+/// Row-block size that spreads `rows` rows across the worker threads, in
+/// multiples of the micro-tile height `mr` and capped so per-task state stays
+/// cache resident.
+pub fn task_rows(rows: usize, mr: usize) -> usize {
+    let want = threads().max(1) * 2;
+    let per = rows.div_ceil(want).max(mr);
+    let per = per.div_ceil(mr) * mr;
+    per.min(128.max(mr))
+}
+
 /// Split `out` into rows of `row` elements and run `f(row_index, row_slice)` in parallel.
 pub fn par_rows(out: &mut [f32], row: usize, f: impl Fn(usize, &mut [f32]) + Sync + Send) {
     if row == 0 || out.is_empty() {
