@@ -32,6 +32,28 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
+/// Row-major `rows x k` matrix times vector `x`; `out[r] = a[r, :] . x`.
+///
+/// Requires `a.len() >= rows * k`, `x.len() >= k` and `out.len() >= rows`.
+pub(crate) fn gemv(a: &[f32], rows: usize, k: usize, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 16 && is_x86_feature_detected!("avx512f") {
+            // SAFETY: feature checked above; slice spans are checked below.
+            unsafe { avx512::gemv(a, rows, k, x, out) };
+            return;
+        }
+        if k >= 8 && is_x86_feature_detected!("avx2") {
+            // SAFETY: feature checked above; slice spans are checked below.
+            unsafe { avx2::gemv(a, rows, k, x, out) };
+            return;
+        }
+    }
+    for r in 0..rows {
+        out[r] = dot(&a[r * k..r * k + k], &x[..k]);
+    }
+}
+
 /// `y += a * x` over the common length of both slices.
 pub fn axpy(y: &mut [f32], x: &[f32], a: f32) {
     let n = y.len().min(x.len());

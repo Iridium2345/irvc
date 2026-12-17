@@ -27,6 +27,33 @@ pub(super) unsafe fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[target_feature(enable = "avx512f")]
+pub(super) unsafe fn gemv(a: &[f32], rows: usize, k: usize, x: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = k;
+    for r in 0..rows {
+        let row = &a[r * k..r * k + n];
+        // SAFETY: the caller guarantees `row`, `x` and `out` spans; tail
+        // elements are handled scalar so no load crosses the row end.
+        unsafe {
+            let mut acc = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let av = _mm512_loadu_ps(row.as_ptr().add(i));
+                let xv = _mm512_loadu_ps(x.as_ptr().add(i));
+                acc = _mm512_fmadd_ps(av, xv, acc);
+                i += 16;
+            }
+            let mut sum = _mm512_reduce_add_ps(acc);
+            while i < n {
+                sum += row[i] * x[i];
+                i += 1;
+            }
+            out[r] = sum;
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f")]
 pub(super) unsafe fn axpy(y: &mut [f32], x: &[f32], a: f32) {
     use std::arch::x86_64::*;
     let n = y.len();

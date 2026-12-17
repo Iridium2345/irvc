@@ -10,7 +10,13 @@ use irvc_core::{Error, Result, Tensor, broadcast_shape, broadcast_strides};
 
 use crate::par::par_rows;
 use output::add_beta_c;
-use product::{Product, product, product_serial};
+pub(crate) use product::Product;
+use product::{product, product_serial};
+
+/// Dense strided product into `out` on the shared micro-tile kernel.
+pub(crate) fn dense_product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
+    product(p, out)
+}
 
 /// Operands of one batch of a batched product.
 fn batch_product<'a>(

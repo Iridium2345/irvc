@@ -2,41 +2,13 @@
 
 mod conv1d;
 mod conv2d;
+mod conv2d_panel;
 mod conv_transpose1d;
+mod deconv2d;
 mod deconv_run;
 
 use irvc_backend::{ConvAttr, ConvTransposeAttr};
 use irvc_core::{Error, Result, Tensor};
-
-use crate::simd::axpy;
-
-/// Accumulate `y[l] += a * x[l * stride + offset]` for in-range positions.
-#[inline]
-fn acc_shifted(y: &mut [f32], x: &[f32], a: f32, offset: isize, stride: usize) {
-    if stride == 1 {
-        let lo = (-offset).max(0) as usize;
-        if lo >= y.len() {
-            return;
-        }
-        let hi_raw = x.len() as isize - offset;
-        if hi_raw <= lo as isize {
-            return;
-        }
-        let hi = (hi_raw as usize).min(y.len());
-        if hi > lo {
-            let xo = (lo as isize + offset) as usize;
-            axpy(&mut y[lo..hi], &x[xo..xo + (hi - lo)], a);
-        }
-    } else {
-        let stride = stride as isize;
-        for (l, yv) in y.iter_mut().enumerate() {
-            let xi = l as isize * stride + offset;
-            if xi >= 0 && (xi as usize) < x.len() {
-                *yv += a * x[xi as usize];
-            }
-        }
-    }
-}
 
 fn bias_vec(b: Option<&Tensor>, cout: usize) -> Result<Option<&[f32]>> {
     match b {
@@ -103,7 +75,7 @@ pub fn conv_transpose(
 ) -> Result<Tensor> {
     match x.rank() {
         3 => conv_transpose1d::conv_transpose1d(x, w, b, a),
-        4 => conv2d::conv_transpose2d(x, w, b, a),
+        4 => deconv2d::conv_transpose2d(x, w, b, a),
         r => Err(Error::backend(format!(
             "conv_transpose supports rank 3/4, got {r}"
         ))),

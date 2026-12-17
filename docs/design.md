@@ -42,12 +42,15 @@ WAV (tgt_sr)
 - 图优化（加载时一次性）：将 RMVPE 的 `Conv → BatchNormalization` 折叠为 Conv 权重/偏置（语义不变，误差仅浮点舍入）；不再做其他改写。
 
 ### 性能与并行
-- CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；按行块分工的多线程（std 线程 + 分块，`par::task_rows` 决定每任务行数）。
+- CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；多线程走常驻工作线程池（`par/pool.rs`，`OnceLock` 首次使用时创建，调用方按行块提交、阻塞等完成并把任务 panic 回抛；工作线程内的嵌套切分内联执行）。`par::task_rows` 决定每任务行数。
 - 关键 kernel：共享微瓦片核（`kernels/`）：一次 kernel 计算 `C[r,j] += Σ_{g,t} A[r,g,t]*B[g,t,j]`，A/B 的行、组、抽头、列步长由调用方给出，输出按 8x32（AVX-512）或 4x16（AVX2）分块，标量层作为参考实现；`tile()` 校验步长跨度并把失败沿返回值上抛。
   - matmul/gemm：`gemm/product.rs` 按行块并行调用微瓦片；`gemm_transpose` 通过步长（不做整矩阵转置）；`[batch,1,k] x [k,n]` 广播单行批量折叠成一次稠密乘积，其余批量在批维并行。
   - conv1d：`conv/conv1d.rs` 把输出列拆成整宽内部块（直接在输入上按 dil/stride 取窗，无 im2col）与边缘面板（每 (batch,group) 打包一次的 im2col 行）。
   - conv_transpose1d：`conv/conv_transpose1d.rs` + `conv/deconv_run.rs` 按 `l mod stride` 分解输出相位，抽头权重打包一次、输入零填充一次，逐相位用微瓦片并把结果交织写回输出。
-  - 2D Conv/ConvTranspose（RMVPE）、LayerNorm、Softmax、GRU、元素级：保持原直接实现。
+  - conv2d：`conv/conv2d.rs` + `conv/conv2d_panel.rs` 把每个 (batch,group) 的输出位置按 4M 元素上限分块打包 `K x chunk` 隐式 GEMM 面板（`K = cin_g*kh*kw`），权重行与面板交给微瓦片，按通道块并行写入互不重叠的连续输出行；有 bias 时先填列再 `beta=1`。
+  - gru：`gru.rs` + `gru/step.rs` 把 `X W^T + b` 组织为一次稠密乘积（layout 1 先按 (t,batch) 重排输入行），时间递推的 `R · h` 走 `simd::gemv`（AVX-512/AVX2/标量三层，按行主序一次特性分派）；`linear_before_reset=false` 时为 `R_h · (r⊙h)` 单独一次 GEMV。
+  - average_pool：`norm.rs` 的 `pool2x2` 快路径（kh=kw=sh=sw=2、pads 全 0，常数除数 4）与 `pool_general`（按 oh 预判有效输入行，分母只计有效元素）。
+  - 2D ConvTranspose、LayerNorm、Softmax、元素级、resize：保持原直接实现。
 - Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant（≤32 个 u32）传形状参数；conv / convtranspose / gemm 为共享内存分块隐式 GEMM（每工作组 64 通道 × 64 空间位置，16×16 线程，每线程 4×4 寄存器块，TK=16，共享缓存 65 步长填充）；matmul 与 gemm 共用同一个批量 GEMM shader；其余 shader（逐元素/norm/池化/resize/gru）仍为 1-D 线程映射。
 - Vulkan 缓冲与同步：设备张量句柄带 owner/id/shape 与引用计数；缓冲来自最适配池（批量刷新后回收复用）；管线按 shader 缓存并共享一个 `vk::PipelineCache`；同一批内多派发录进一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（64 个描述符集或批内溢出）时提交并等待栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。
 - 图内放置：后端实现 `DeviceExec` 时，图执行器把重计算算子的输入/输出留在设备上（图输入/每 run 临时上传一次、initializer 跨 run 缓存、图输出一次性下载），宿主算子边界按需显式搬运；`Identity`/`Shape`/`Cast`/`Reshape`/`Unsqueeze`/`Squeeze` 在设备张量上用视图句柄完成，不搬运数据。
