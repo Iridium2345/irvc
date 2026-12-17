@@ -8,7 +8,7 @@
 - 输入：单声道 WAV（任意采样率）；输出：单声道 WAV，采样率 = 模型 `sample_rate`（linxi 为 40000 Hz），输出样本数与输入在目标采样率下的样本数一致。
 - 管线按以下顺序执行，与参考实现（`scripts/export_wav_golden.py` 记录的 `tts-with-rvc-onnx` 链路）行为一致：
   1. 输入重采样到目标采样率；
-  2. 反射填充（3 s）+ DC 阻断；
+  2. 反射填充（3 s）；
   3. ContentVec（16 kHz）：重采样到 16 kHz → 16 kHz 反射填充 → 编码器 → 时间轴 ×2 上采样得到 `feats[T, 768]`；
   4. RMVPE：40 kHz 反射填充窗口 → STFT log-mel（`mel_basis_htk`）→ 模型 → salience 解码 → 中值滤波（`filter_radius`）得到 `pitchf`；按 `pitch` 半音偏移并量化得到 `pitch`（1..255）；
   5. 索引混合：`index_rate > 0` 且模型带索引时，用 Faiss 索引检索最近邻并按 `1/(d²+1e-8)` 加权，按 `feats = (1-rate)·feats + rate·blended` 混合 `feats`；
