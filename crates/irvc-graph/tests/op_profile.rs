@@ -1,0 +1,77 @@
+//! Diagnostic op profiler (ignored): prints slowest nodes per model.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use irvc_core::Tensor;
+use irvc_cpu::CpuBackend;
+use irvc_graph::Graph;
+
+fn share_dir() -> PathBuf {
+    std::env::var("IRVC_V2_SHARE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("../../../deploy/onnx-e2e"))
+}
+
+fn model_dir() -> PathBuf {
+    std::env::var("IRVC_V2_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("../../../output_model/onnx/linxi"))
+}
+
+fn print_top(label: &str, timings: &[irvc_graph::OpTiming]) {
+    let total: f64 = timings.iter().map(|t| t.ms).sum();
+    eprintln!("== {label}: {total:.1} ms across {} nodes", timings.len());
+    for t in timings.iter().take(15) {
+        eprintln!("  {:8.1} ms  {:20} {}", t.ms, t.op_type, t.name);
+    }
+}
+
+#[test]
+#[ignore = "diagnostic profiling of slow nodes"]
+fn profile_models() {
+    let cpu = CpuBackend;
+    let cv = Graph::from_file(&share_dir().join("vec-768-layer-12.onnx"), 42).expect("contentvec");
+    let n = 16_000usize;
+    let data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.01).sin() * 0.1).collect();
+    let mut feeds = HashMap::new();
+    feeds.insert(
+        "source".to_string(),
+        Tensor::new_f32(vec![1, 1, n], data).unwrap(),
+    );
+    let (_, t) = cv.run_profiled(&feeds, &cpu).expect("contentvec run");
+    print_top("contentvec 1s", &t);
+
+    let generator = Graph::from_file(&model_dir().join("linxi.onnx"), 42).expect("generator");
+    let tlen = 34usize;
+    let phone: Vec<f32> = (0..tlen * 768)
+        .map(|i| ((i as f32) * 0.001).sin() * 0.1)
+        .collect();
+    let rnd: Vec<f32> = (0..192 * tlen)
+        .map(|i| ((i as f32) * 0.002).cos() * 0.1)
+        .collect();
+    let mut feeds = HashMap::new();
+    feeds.insert(
+        "phone".to_string(),
+        Tensor::new_f32(vec![1, tlen, 768], phone).unwrap(),
+    );
+    feeds.insert(
+        "phone_lengths".to_string(),
+        Tensor::new_i64(vec![1], vec![tlen as i64]).unwrap(),
+    );
+    feeds.insert(
+        "pitch".to_string(),
+        Tensor::new_i64(vec![1, tlen], vec![3; tlen]).unwrap(),
+    );
+    feeds.insert(
+        "pitchf".to_string(),
+        Tensor::new_f32(vec![1, tlen], vec![200.0; tlen]).unwrap(),
+    );
+    feeds.insert("ds".to_string(), Tensor::new_i64(vec![1], vec![0]).unwrap());
+    feeds.insert(
+        "rnd".to_string(),
+        Tensor::new_f32(vec![1, 192, tlen], rnd).unwrap(),
+    );
+    let (_, t) = generator.run_profiled(&feeds, &cpu).expect("generator run");
+    print_top("generator T=34", &t);
+}

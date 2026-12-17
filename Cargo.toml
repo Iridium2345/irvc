@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/irvc-core",
+    "crates/irvc-onnx",
+    "crates/irvc-backend",
+    "crates/irvc-cpu",
+    "crates/irvc-vulkan",
+    "crates/irvc-graph",
+    "crates/irvc-pipeline",
+    "crates/irvc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+irvc-core = { path = "crates/irvc-core" }
+irvc-onnx = { path = "crates/irvc-onnx" }
+irvc-backend = { path = "crates/irvc-backend" }
+irvc-cpu = { path = "crates/irvc-cpu" }
+irvc-vulkan = { path = "crates/irvc-vulkan" }
+irvc-graph = { path = "crates/irvc-graph" }
+irvc-pipeline = { path = "crates/irvc-pipeline" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

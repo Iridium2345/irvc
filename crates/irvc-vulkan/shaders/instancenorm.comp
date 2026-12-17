@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
+layout(set = 0, binding = 3) readonly buffer In1 { float s[]; };
+layout(set = 0, binding = 4) readonly buffer In2 { float b[]; };
+layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    uint rows = p[0];
+    uint sp = p[1];
+    uint c = p[2];
+    if (row >= rows) return;
+    float eps = uintBitsToFloat(p[3]);
+    uint ch = row % c;
+    uint base = row * sp;
+    float mean = 0.0;
+    for (uint j = 0u; j < sp; ++j) mean += x[base + j];
+    mean /= float(sp);
+    float var = 0.0;
+    for (uint j = 0u; j < sp; ++j) {
+        float d = x[base + j] - mean;
+        var += d * d;
+    }
+    var /= float(sp);
+    float inv = 1.0 / sqrt(var + eps);
+    for (uint j = 0u; j < sp; ++j) {
+        o[base + j] = (x[base + j] - mean) * inv * s[ch] + b[ch];
+    }
+}

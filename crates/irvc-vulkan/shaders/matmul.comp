@@ -1,0 +1,38 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float a[]; };
+layout(set = 0, binding = 3) readonly buffer In1 { float b[]; };
+layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint m = p[0];
+    uint n = p[1];
+    uint k = p[2];
+    uint brank = p[3];
+    uint bnum = p[4];
+    if (idx >= bnum * m * n) return;
+    uint j = idx % n;
+    uint t = idx / n;
+    uint i = t % m;
+    uint bi = t / m;
+    uint aoff = 0u;
+    uint boff = 0u;
+    uint rem = bi;
+    for (int d = int(brank) - 1; d >= 0; --d) {
+        uint u = uint(d);
+        uint dim = p[5 + u];
+        uint coord = rem % dim;
+        rem /= dim;
+        aoff += coord * p[9 + u];
+        boff += coord * p[13 + u];
+    }
+    float acc = 0.0;
+    uint arow = aoff + i * k;
+    uint bcol = boff + j;
+    for (uint kk = 0u; kk < k; ++kk) {
+        acc += a[arow + kk] * b[bcol + kk * n];
+    }
+    o[idx] = acc;
+}

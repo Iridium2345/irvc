@@ -1,0 +1,9 @@
+[package]
+name = "irvc-cpu"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 irvc-cpu"
+
+[dependencies]
+irvc-core = { workspace = true }
+irvc-backend = { workspace = true }

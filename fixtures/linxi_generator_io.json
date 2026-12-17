@@ -1,0 +1,67 @@
+{
+  "model": "generator",
+  "path": "output_model/onnx/linxi/linxi.onnx",
+  "input_name": null,
+  "output_name": "audio",
+  "inputs": [
+    {
+      "name": "phone",
+      "shape": [
+        1,
+        "T",
+        768
+      ],
+      "dtype": "tensor(float)"
+    },
+    {
+      "name": "phone_lengths",
+      "shape": [
+        1
+      ],
+      "dtype": "tensor(int64)"
+    },
+    {
+      "name": "pitch",
+      "shape": [
+        1,
+        "T"
+      ],
+      "dtype": "tensor(int64)"
+    },
+    {
+      "name": "pitchf",
+      "shape": [
+        1,
+        "T"
+      ],
+      "dtype": "tensor(float)"
+    },
+    {
+      "name": "ds",
+      "shape": [
+        1
+      ],
+      "dtype": "tensor(int64)"
+    },
+    {
+      "name": "rnd",
+      "shape": [
+        1,
+        192,
+        "T"
+      ],
+      "dtype": "tensor(float)"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "audio",
+      "shape": [
+        1,
+        1,
+        "Tanhaudio_dim_2"
+      ],
+      "dtype": "tensor(float)"
+    }
+  ]
+}

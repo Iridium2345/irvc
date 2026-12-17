@@ -1,0 +1,28 @@
+{
+  "model": "rmvpe",
+  "path": "deploy/onnx-e2e/rmvpe.onnx",
+  "input_name": "input",
+  "output_name": "output",
+  "inputs": [
+    {
+      "name": "input",
+      "shape": [
+        1,
+        128,
+        "time"
+      ],
+      "dtype": "tensor(float)"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        "Sigmoidoutput_dim_0",
+        "Sigmoidoutput_dim_1",
+        360
+      ],
+      "dtype": "tensor(float)"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
+layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint out_n = p[0];
+    if (idx >= out_n) return;
+    uint op = p[1];
+    uint rank = p[2];
+    uint rem = idx;
+    uint base = 0u;
+    for (int d = int(rank) - 1; d >= 0; --d) {
+        uint u = uint(d);
+        if (p[15 + u] == 0u) {
+            uint dim = p[3 + u];
+            uint coord = rem % dim;
+            rem /= dim;
+            base += coord * p[9 + u];
+        }
+    }
+    uint rcount = p[21];
+    uint counters[6];
+    for (int d = 0; d < 6; ++d) counters[d] = 0u;
+    float acc = 0.0;
+    for (uint t = 0u; t < rcount; ++t) {
+        uint off = base;
+        for (int d = 0; d < 6; ++d) {
+            if (p[15 + uint(d)] != 0u) off += counters[d] * p[9 + uint(d)];
+        }
+        acc += x[off];
+        for (int d = int(rank) - 1; d >= 0; --d) {
+            uint u = uint(d);
+            if (p[15 + u] != 0u) {
+                counters[u] += 1u;
+                if (counters[u] < p[3 + u]) break;
+                counters[u] = 0u;
+            }
+        }
+    }
+    if (op == 0u) acc /= float(rcount);
+    o[idx] = acc;
+}

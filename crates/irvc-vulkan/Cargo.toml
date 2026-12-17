@@ -1,0 +1,11 @@
+[package]
+name = "irvc-vulkan"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 Vulkan compute backend"
+build = "build.rs"
+
+[dependencies]
+irvc-core = { workspace = true }
+irvc-backend = { workspace = true }
+ash = "0.38.0"

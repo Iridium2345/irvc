@@ -1,0 +1,93 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer OutY { float y[]; };
+layout(set = 0, binding = 1) buffer OutYh { float yh[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
+layout(set = 0, binding = 3) readonly buffer In1 { float w[]; };
+layout(set = 0, binding = 4) readonly buffer In2 { float r[]; };
+layout(set = 0, binding = 5) readonly buffer In3 { float b[]; };
+layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+
+shared float hsh[256];
+shared float rsh[256];
+
+float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint seq = p[0];
+    uint batch = p[1];
+    uint in_dim = p[2];
+    uint hidden = p[3];
+    uint dirs = p[4];
+    uint lbr = p[5];
+    uint reverse_only = p[6];
+    uint dir = wg / batch;
+    uint bi = wg % batch;
+    bool rev = reverse_only != 0u || (dirs == 2u && dir == 1u);
+    uint h3 = 3u * hidden;
+    uint wbase = dir * h3 * in_dim;
+    uint rbase = dir * h3 * hidden;
+    uint bbase = dir * 6u * hidden;
+    if (lid < hidden) {
+        hsh[lid] = 0.0;
+        rsh[lid] = 0.0;
+    }
+    barrier();
+    for (uint step = 0u; step < seq; ++step) {
+        uint t = rev ? (seq - 1u - step) : step;
+        float z = 0.0;
+        float xn = 0.0;
+        float newh = 0.0;
+        if (lid < hidden) {
+            uint j = lid;
+            uint xbase = (t * batch + bi) * in_dim;
+            float xz = b[bbase + j];
+            float xr = b[bbase + hidden + j];
+            xn = b[bbase + 2u * hidden + j];
+            for (uint kk = 0u; kk < in_dim; ++kk) {
+                float xv = x[xbase + kk];
+                xz += xv * w[wbase + j * in_dim + kk];
+                xr += xv * w[wbase + (hidden + j) * in_dim + kk];
+                xn += xv * w[wbase + (2u * hidden + j) * in_dim + kk];
+            }
+            float hz = b[bbase + 3u * hidden + j];
+            float hr = b[bbase + 4u * hidden + j];
+            float hn = b[bbase + 5u * hidden + j];
+            for (uint kk = 0u; kk < hidden; ++kk) {
+                float hv = hsh[kk];
+                hz += hv * r[rbase + j * hidden + kk];
+                hr += hv * r[rbase + (hidden + j) * hidden + kk];
+                hn += hv * r[rbase + (2u * hidden + j) * hidden + kk];
+            }
+            z = sigm(xz + hz);
+            float rj = sigm(xr + hr);
+            rsh[j] = rj;
+            if (lbr != 0u) {
+                float hh = tanh(xn + rj * hn);
+                newh = (1.0 - z) * hh + z * hsh[j];
+            }
+        }
+        barrier();
+        if (lid < hidden && lbr == 0u) {
+            uint j = lid;
+            float acc = b[bbase + 5u * hidden + j];
+            for (uint kk = 0u; kk < hidden; ++kk) {
+                acc += (rsh[kk] * hsh[kk]) * r[rbase + (2u * hidden + j) * hidden + kk];
+            }
+            float hh = tanh(xn + acc);
+            newh = (1.0 - z) * hh + z * hsh[j];
+        }
+        barrier();
+        if (lid < hidden) {
+            uint yoff = ((t * dirs + dir) * batch + bi) * hidden + lid;
+            y[yoff] = newh;
+            hsh[lid] = newh;
+        }
+        barrier();
+    }
+    if (lid < hidden) {
+        yh[(dir * batch + bi) * hidden + lid] = hsh[lid];
+    }
+}

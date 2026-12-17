@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
+layout(set = 0, binding = 3) readonly buffer In1 { float w[]; };
+layout(set = 0, binding = 4) readonly buffer In2 { float bias[]; };
+layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p[0]) return;
+    uint cin = p[2];
+    uint cout = p[3];
+    uint h = p[4];
+    uint wd = p[5];
+    uint kh = p[6];
+    uint kw = p[7];
+    uint sh = p[8];
+    uint sw = p[9];
+    uint ph = p[10];
+    uint pw = p[11];
+    uint dh = p[12];
+    uint dw = p[13];
+    uint oh = p[14];
+    uint ow = p[15];
+    uint group = p[16];
+    uint has_bias = p[17];
+    uint ow_i = idx % ow;
+    uint t = idx / ow;
+    uint oh_i = t % oh;
+    t /= oh;
+    uint co = t % cout;
+    uint ni = t / cout;
+    uint cin_g = cin / group;
+    uint cout_g = cout / group;
+    uint g = co / cout_g;
+    uint co_l = co % cout_g;
+    float acc = has_bias != 0u ? bias[co] : 0.0;
+    for (uint ci_l = 0u; ci_l < cin_g; ++ci_l) {
+        uint ci = g * cin_g + ci_l;
+        uint xbase = (ni * cin + ci) * h * wd;
+        uint wbase = (ci * cout_g + co_l) * kh * kw;
+        for (uint ki = 0u; ki < kh; ++ki) {
+            int th = int(oh_i) + int(ph) - int(ki * dh);
+            if (th < 0 || th % int(sh) != 0) continue;
+            uint ih = uint(th / int(sh));
+            if (ih >= h) continue;
+            for (uint kj = 0u; kj < kw; ++kj) {
+                int tw = int(ow_i) + int(pw) - int(kj * dw);
+                if (tw < 0 || tw % int(sw) != 0) continue;
+                uint iw = uint(tw / int(sw));
+                if (iw >= wd) continue;
+                acc += x[xbase + ih * wd + iw] * w[wbase + ki * kw + kj];
+            }
+        }
+    }
+    o[idx] = acc;
+}

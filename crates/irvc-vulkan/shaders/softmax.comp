@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
+layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint outer = p[0];
+    uint dim = p[1];
+    uint inner = p[2];
+    if (idx >= outer * inner) return;
+    uint oi = idx / inner;
+    uint ii = idx % inner;
+    uint base = oi * dim * inner + ii;
+    float mx = -3.4e38;
+    for (uint d = 0u; d < dim; ++d) mx = max(mx, x[base + d * inner]);
+    float sum = 0.0;
+    for (uint d = 0u; d < dim; ++d) sum += exp(x[base + d * inner] - mx);
+    float inv = 1.0 / sum;
+    for (uint d = 0u; d < dim; ++d) {
+        o[base + d * inner] = exp(x[base + d * inner] - mx) * inv;
+    }
+}

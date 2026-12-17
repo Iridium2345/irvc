@@ -1,0 +1,304 @@
+//! `irvc-v2 bench`: per-stage synthetic-input timing + GFLOP/s on a backend.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use irvc_backend::{
+    Backend, BackendKind, BinaryOp, ConvAttr, ConvTransposeAttr, GemmAttr, GruAttr, GruOutput,
+    LayerNormAttr, PoolAttr, ReduceOp, ResizeAttr, UnaryOp,
+};
+use irvc_core::{Error, Result, Tensor};
+use irvc_cpu::CpuBackend;
+use irvc_graph::Graph;
+use irvc_vulkan::VulkanBackend;
+
+/// Wraps a backend and accumulates an estimate of executed FLOPs.
+struct Counting<'a> {
+    inner: &'a dyn Backend,
+    flops: AtomicU64,
+}
+
+impl<'a> Counting<'a> {
+    fn new(inner: &'a dyn Backend) -> Self {
+        Self {
+            inner,
+            flops: AtomicU64::new(0),
+        }
+    }
+    fn add(&self, n: u64) {
+        self.flops.fetch_add(n, Ordering::Relaxed);
+    }
+    fn add_elems(&self, t: &Tensor, per_elem: u64) {
+        self.add(t.numel() as u64 * per_elem);
+    }
+    fn total(&self) -> u64 {
+        self.flops.load(Ordering::Relaxed)
+    }
+}
+
+impl Backend for Counting<'_> {
+    fn kind(&self) -> BackendKind {
+        self.inner.kind()
+    }
+    fn conv(&self, x: &Tensor, w: &Tensor, b: Option<&Tensor>, a: &ConvAttr) -> Result<Tensor> {
+        let out = self.inner.conv(x, w, b, a)?;
+        let cin_g = w.shape.get(1).copied().unwrap_or(1) as u64;
+        let kernel: u64 = w.shape[2..]
+            .iter()
+            .map(|&d| d as u64)
+            .product::<u64>()
+            .max(1);
+        self.add(out.numel() as u64 * 2 * cin_g * kernel);
+        Ok(out)
+    }
+    fn conv_transpose(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: Option<&Tensor>,
+        a: &ConvTransposeAttr,
+    ) -> Result<Tensor> {
+        let out = self.inner.conv_transpose(x, w, b, a)?;
+        let cout_g = w.shape.get(1).copied().unwrap_or(1) as u64;
+        let kernel: u64 = w.shape[2..]
+            .iter()
+            .map(|&d| d as u64)
+            .product::<u64>()
+            .max(1);
+        self.add(x.numel() as u64 * 2 * cout_g * kernel);
+        Ok(out)
+    }
+    fn matmul(&self, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+        let out = self.inner.matmul(a, b)?;
+        let k = a.shape.last().copied().unwrap_or(1) as u64;
+        self.add(out.numel() as u64 * 2 * k);
+        Ok(out)
+    }
+    fn gemm(&self, a: &Tensor, b: &Tensor, c: Option<&Tensor>, attr: &GemmAttr) -> Result<Tensor> {
+        let out = self.inner.gemm(a, b, c, attr)?;
+        let (m, k) = if attr.trans_a {
+            (a.shape[1], a.shape[0])
+        } else {
+            (a.shape[0], a.shape[1])
+        };
+        let n = out.shape.get(1).copied().unwrap_or(1);
+        self.add(2 * m as u64 * n as u64 * k as u64);
+        Ok(out)
+    }
+    fn layer_norm(&self, x: &Tensor, s: &Tensor, b: &Tensor, a: &LayerNormAttr) -> Result<Tensor> {
+        let out = self.inner.layer_norm(x, s, b, a)?;
+        self.add_elems(x, 6);
+        Ok(out)
+    }
+    fn softmax(&self, x: &Tensor, axis: i64) -> Result<Tensor> {
+        let out = self.inner.softmax(x, axis)?;
+        self.add_elems(x, 5);
+        Ok(out)
+    }
+    fn instance_norm(&self, x: &Tensor, s: &Tensor, b: &Tensor, eps: f32) -> Result<Tensor> {
+        let out = self.inner.instance_norm(x, s, b, eps)?;
+        self.add_elems(x, 6);
+        Ok(out)
+    }
+    fn average_pool(&self, x: &Tensor, a: &PoolAttr) -> Result<Tensor> {
+        let out = self.inner.average_pool(x, a)?;
+        let k: u64 = a
+            .kernel_shape
+            .iter()
+            .map(|&d| d as u64)
+            .product::<u64>()
+            .max(1);
+        self.add(out.numel() as u64 * k);
+        Ok(out)
+    }
+    fn gru(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        r: &Tensor,
+        b: &Tensor,
+        a: &GruAttr,
+    ) -> Result<GruOutput> {
+        let out = self.inner.gru(x, w, r, b, a)?;
+        let h = a.hidden_size as u64;
+        let seq = x.shape.first().copied().unwrap_or(0) as u64;
+        let batch = x.shape.get(1).copied().unwrap_or(0) as u64;
+        let input = x.shape.get(2).copied().unwrap_or(0) as u64;
+        let dirs = match a.direction.as_str() {
+            "bidirectional" => 2u64,
+            _ => 1u64,
+        };
+        self.add(seq * batch * dirs * 2 * 3 * h * (input + h));
+        Ok(out)
+    }
+    fn unary(&self, op: UnaryOp, x: &Tensor) -> Result<Tensor> {
+        let out = self.inner.unary(op, x)?;
+        self.add_elems(x, 1);
+        Ok(out)
+    }
+    fn binary(&self, op: BinaryOp, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+        let out = self.inner.binary(op, a, b)?;
+        self.add_elems(&out, 1);
+        Ok(out)
+    }
+    fn reduce(&self, op: ReduceOp, x: &Tensor, axes: &[usize], keepdims: bool) -> Result<Tensor> {
+        let out = self.inner.reduce(op, x, axes, keepdims)?;
+        self.add_elems(x, 1);
+        Ok(out)
+    }
+    fn resize(&self, x: &Tensor, scales: &[f32], a: &ResizeAttr) -> Result<Tensor> {
+        let out = self.inner.resize(x, scales, a)?;
+        self.add_elems(&out, 1);
+        Ok(out)
+    }
+}
+
+fn arg_val<'a>(args: &'a [String], i: &mut usize, key: &str) -> Result<&'a String> {
+    *i += 1;
+    args.get(*i)
+        .ok_or_else(|| Error::params(format!("missing value for `{key}`")))
+}
+
+fn default_dir(env: &str, fallback: &str) -> std::path::PathBuf {
+    std::env::var(env)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| fallback.into())
+}
+
+fn bench_stage(
+    label: &str,
+    graph: &Graph,
+    feeds: &HashMap<String, Tensor>,
+    backend: &dyn Backend,
+    reps: usize,
+) -> Result<()> {
+    let counting = Counting::new(backend);
+    let _ = graph.run(feeds, &counting)?;
+    let flops = counting.total();
+    let mut best_ms = f64::INFINITY;
+    for _ in 0..reps.max(1) {
+        let counting = Counting::new(backend);
+        let t = Instant::now();
+        let _ = graph.run(feeds, &counting)?;
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if ms < best_ms {
+            best_ms = ms;
+        }
+    }
+    let gflops = flops as f64 / (best_ms / 1000.0) / 1e9;
+    println!(
+        "stage={label} backend={} best_ms={best_ms:.1} gflops={gflops:.1}",
+        backend.kind().name()
+    );
+    Ok(())
+}
+
+/// Entry point for `irvc-v2 bench`.
+pub fn run_bench(args: &[String]) -> Result<i32> {
+    let mut model_dir = default_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi");
+    let mut share_dir = default_dir("IRVC_V2_SHARE_DIR", "../deploy/onnx-e2e");
+    let mut backend_name = "cpu".to_string();
+    let mut window = 16000usize;
+    let mut frames = 64usize;
+    let mut reps = 3usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model-dir" => model_dir = arg_val(args, &mut i, "--model-dir")?.into(),
+            "--share-dir" => share_dir = arg_val(args, &mut i, "--share-dir")?.into(),
+            "--backend" => backend_name = arg_val(args, &mut i, "--backend")?.clone(),
+            "--window-samples" => {
+                window = arg_val(args, &mut i, "--window-samples")?
+                    .parse()
+                    .map_err(|_| Error::params("bad --window-samples"))?
+            }
+            "--frames" => {
+                frames = arg_val(args, &mut i, "--frames")?
+                    .parse()
+                    .map_err(|_| Error::params("bad --frames"))?
+            }
+            "--reps" => {
+                reps = arg_val(args, &mut i, "--reps")?
+                    .parse()
+                    .map_err(|_| Error::params("bad --reps"))?
+            }
+            other => return Err(Error::params(format!("unknown option `{other}`"))),
+        }
+        i += 1;
+    }
+    let cpu = CpuBackend;
+    let vk: Option<VulkanBackend> = match backend_name.as_str() {
+        "cpu" => None,
+        "vulkan" | "hybrid" => Some(VulkanBackend::new()?),
+        "auto" => match VulkanBackend::new() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("auto: vulkan unavailable ({e}); using cpu");
+                None
+            }
+        },
+        other => return Err(Error::params(format!("unknown backend `{other}`"))),
+    };
+    let (cv_b, f0_b, gen_b): (&dyn Backend, &dyn Backend, &dyn Backend) =
+        match (&backend_name[..], &vk) {
+            (_, None) => (&cpu, &cpu, &cpu),
+            ("vulkan", Some(v)) => (v, v, v),
+            (_, Some(v)) => (&cpu, &cpu, v),
+        };
+    let cv = Graph::from_file(&share_dir.join("vec-768-layer-12.onnx"), 42)?;
+    let rmvpe = Graph::from_file(&share_dir.join("rmvpe.onnx"), 42)?;
+    let generator = Graph::from_file(&model_dir.join("linxi.onnx"), 42)?;
+
+    let mut cv_feeds = HashMap::new();
+    let cv_in: Vec<f32> = (0..window)
+        .map(|k| ((k as f32) * 0.001).sin() * 0.1)
+        .collect();
+    cv_feeds.insert(
+        "source".to_string(),
+        Tensor::new_f32(vec![1, 1, window], cv_in)?,
+    );
+    bench_stage("contentvec", &cv, &cv_feeds, cv_b, reps)?;
+
+    let mut r_feeds = HashMap::new();
+    let r_frames = 32 * frames.div_ceil(32);
+    let r_in: Vec<f32> = (0..128 * r_frames)
+        .map(|k| ((k as f32) * 0.003).sin() * 0.1)
+        .collect();
+    r_feeds.insert(
+        "input".to_string(),
+        Tensor::new_f32(vec![1, 128, r_frames], r_in)?,
+    );
+    bench_stage("rmvpe", &rmvpe, &r_feeds, f0_b, reps)?;
+
+    let mut g_feeds = HashMap::new();
+    let phone: Vec<f32> = (0..frames * 768)
+        .map(|k| ((k as f32) * 0.001).sin() * 0.1)
+        .collect();
+    let rnd: Vec<f32> = (0..192 * frames)
+        .map(|k| ((k as f32) * 0.002).cos() * 0.1)
+        .collect();
+    g_feeds.insert(
+        "phone".to_string(),
+        Tensor::new_f32(vec![1, frames, 768], phone)?,
+    );
+    g_feeds.insert(
+        "phone_lengths".to_string(),
+        Tensor::new_i64(vec![1], vec![frames as i64])?,
+    );
+    g_feeds.insert(
+        "pitch".to_string(),
+        Tensor::new_i64(vec![1, frames], vec![3; frames])?,
+    );
+    g_feeds.insert(
+        "pitchf".to_string(),
+        Tensor::new_f32(vec![1, frames], vec![200.0; frames])?,
+    );
+    g_feeds.insert("ds".to_string(), Tensor::new_i64(vec![1], vec![0])?);
+    g_feeds.insert(
+        "rnd".to_string(),
+        Tensor::new_f32(vec![1, 192, frames], rnd)?,
+    );
+    bench_stage("generator", &generator, &g_feeds, gen_b, reps)?;
+    Ok(0)
+}

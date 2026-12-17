@@ -1,0 +1,8 @@
+[package]
+name = "irvc-onnx"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 irvc-onnx"
+
+[dependencies]
+irvc-core = { workspace = true }

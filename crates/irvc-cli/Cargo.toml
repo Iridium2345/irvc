@@ -1,0 +1,17 @@
+[package]
+name = "irvc-cli"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 CLI (irvc-v2)"
+
+[[bin]]
+name = "irvc-v2"
+path = "src/main.rs"
+
+[dependencies]
+irvc-core = { workspace = true }
+irvc-backend = { workspace = true }
+irvc-graph = { workspace = true }
+irvc-cpu = { workspace = true }
+irvc-vulkan = { workspace = true }
+irvc-pipeline = { workspace = true }

@@ -1,0 +1,41 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
+layout(set = 0, binding = 6) readonly buffer Params { uint p[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p[0]) return;
+    uint c = p[1];
+    uint h = p[2];
+    uint wd = p[3];
+    uint kh = p[4];
+    uint kw = p[5];
+    uint sh = p[6];
+    uint sw = p[7];
+    uint pt = p[8];
+    uint pl = p[9];
+    uint oh = p[10];
+    uint ow = p[11];
+    uint ow_i = idx % ow;
+    uint t = idx / ow;
+    uint oh_i = t % oh;
+    t /= oh;
+    uint ch = t % c;
+    uint ni = t / c;
+    uint xbase = (ni * c + ch) * h * wd;
+    float sum = 0.0;
+    uint cnt = 0u;
+    for (uint ki = 0u; ki < kh; ++ki) {
+        int ih = int(oh_i * sh + ki) - int(pt);
+        if (ih < 0 || ih >= int(h)) continue;
+        for (uint kj = 0u; kj < kw; ++kj) {
+            int iw = int(ow_i * sw + kj) - int(pl);
+            if (iw < 0 || iw >= int(wd)) continue;
+            sum += x[xbase + uint(ih) * wd + uint(iw)];
+            cnt += 1u;
+        }
+    }
+    o[idx] = cnt > 0u ? sum / float(cnt) : 0.0;
+}

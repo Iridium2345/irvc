@@ -1,0 +1,7 @@
+[package]
+name = "irvc-core"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 core types"
+
+[dependencies]

@@ -1,0 +1,13 @@
+[package]
+name = "irvc-graph"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 irvc-graph"
+
+[dependencies]
+irvc-core = { workspace = true }
+irvc-onnx = { workspace = true }
+irvc-backend = { workspace = true }
+
+[dev-dependencies]
+irvc-cpu = { workspace = true }

@@ -1,0 +1,13 @@
+[package]
+name = "irvc-pipeline"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 irvc-pipeline"
+
+[dependencies]
+irvc-core = { workspace = true }
+irvc-onnx = { workspace = true }
+irvc-backend = { workspace = true }
+irvc-cpu = { workspace = true }
+irvc-vulkan = { workspace = true }
+irvc-graph = { workspace = true }

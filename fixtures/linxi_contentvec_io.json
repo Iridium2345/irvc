@@ -1,0 +1,28 @@
+{
+  "model": "contentvec",
+  "path": "deploy/onnx-e2e/vec-768-layer-12.onnx",
+  "input_name": "source",
+  "output_name": "embed",
+  "inputs": [
+    {
+      "name": "source",
+      "shape": [
+        1,
+        1,
+        "sample_length"
+      ],
+      "dtype": "tensor(float)"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "embed",
+      "shape": [
+        "Transposeembed_dim_0",
+        "Transposeembed_dim_1",
+        768
+      ],
+      "dtype": "tensor(float)"
+    }
+  ]
+}

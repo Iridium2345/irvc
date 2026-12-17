@@ -1,0 +1,97 @@
+# 设计：Iridium-RVC-v2 离线管线与计算后端
+
+> 对应规格：`docs/spec.md`（已确认，2026-12-18）
+
+## 流程
+
+### 离线转换（里程碑 1）
+```
+WAV (任意采样率)
+  │ resample → tgt_sr
+  ▼
+audio_40k [N]
+  ├──► (CPU) reflect_pad(3s) → DC block → resample 16k → reflect_pad(3s 16k)
+  │        → ContentVec ONNX 图 → feats_raw[T16, 768] → repeat×2 → feats[T, 768]
+  │        → (可选) Faiss index blend(index_rate) → feats_blended
+  │
+  ├──► (CPU) reflect_pad(3s) → RMVPE mel (HTK 128, 16k, n_fft 1024) → RMVPE ONNX 图
+  │        → salience decode → median_filter(filter_radius) → semitone shift
+  │        → align → pitch(i64 1..255), pitchf(f32)
+  │
+  ▼ feats_blended + pitch + pitchf + rnd(seed 或夹具) + ds=0
+(GPU/CPU) Generator ONNX 图 → audio_padded[N + 2*pad]
+  │ trim pad → [N]
+  │ RMS mix (rms_mix_rate) → peak normalize (/ (max/0.99) if >1)
+  ▼
+WAV (tgt_sr)
+```
+
+混合后端装配：
+- `cpu`：三张图全部在 `CpuBackend` 执行。
+- `hybrid` / `auto`：ContentVec + RMVPE + 音频前后处理在 CPU 线程；Generator 图交给 `VulkanBackend`，与 CPU 阶段的后续计算重叠（离线单窗：features/pitch 完成后 generator 在 GPU 执行；实时里程碑中 ContentVec/RMVPE 与上一窗 Generator 并行）。
+- `vulkan`：三张图全部要求 Vulkan；CPU-only 算子（shape 元数据类）允许在宿主执行，重计算算子（Conv/ConvTranspose/MatMul/Gemm/Softmax/LayerNorm/激活/元素级）必须在 Vulkan 执行，否则报错。
+
+### 执行模型
+- `irvc-graph` 从 `.onnx` 读入节点图与 initializer，按拓扑顺序执行节点。
+- 张量有放置位置：`Host` 或 `Device(Vulkan)`。节点按算子表选择执行设备：
+  - 重计算算子：只在目标后端的设备执行（`cpu` 时 Host；`vulkan`/`hybrid` 时 Device）；
+  - 元数据/形状类算子（Shape/Gather/Reshape/Transpose/Slice/Concat/Unsqueeze/Split/Range/Where/Cast/ConstantOfShape/Equal/Less/Greater/Mod 等，张量小）：宿主执行，需要时下载/上传；
+  - 节点需要的张量不在目标位置时自动搬运（显式 copy，不改变数值）。
+- 每个图的输出回宿主供管线使用。
+- 后端 trait 覆盖图里出现的重计算算子：`conv`（1D/2D）、`conv_transpose`（1D/2D）、`matmul`、`gemm`、`layer_norm`、`softmax`、`instance_norm`、`batch_norm`（折叠进 Conv 由图优化器预折叠，见下）、`average_pool`、`gru`、`resize`、以及逐元素/广播族：`add/sub/mul/div/neg/exp/pow/sqrt/erf/tanh/sigmoid/relu/leaky_relu/sin`、`pad/concat/slice/transpose/reshape/unsqueeze/gather/cast/scatter_nd/cumsum/random_uniform/random_normal_like`。
+- 图优化（加载时一次性）：将 RMVPE 的 `Conv → BatchNormalization` 折叠为 Conv 权重/偏置（语义不变，误差仅浮点舍入）；不再做其他改写。
+
+### 性能与并行
+- CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；按核分工的多线程（std 线程 + 分块）。
+- 关键 kernel：1D Conv/ConvTranspose（直接法/分块，通道 128/256/512）、2D Conv（RMVPE）、MatMul/Gemm、LayerNorm、Softmax、元素级。
+- Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant 传形状参数；工作组分块（tile）；缓冲持久化 + 按节点序号复用（不每节点重建）。
+- 阶段并行：`hybrid` 下 ContentVec 与 RMVPE 用两线程并行（输入互不依赖），Generator 用 Vulkan 执行。
+
+## 模块与内部数据
+
+| crate | 职责 |
+|---|---|
+| `irvc-core` | `DType`、`Tensor`（shape + Vec<数据>，`Host` 放置）、`Error` |
+| `irvc-onnx` | 最小 protobuf wire 解析 → `ModelProto/GraphProto/NodeProto/TensorProto/AttributeProto`；initializer 加载为 `Tensor`；不依赖外部 protobuf 库 |
+| `irvc-backend` | `Backend` trait（算子签名、能力表、设备缓冲抽象）、`Placement`、`BackendKind` |
+| `irvc-cpu` | `CpuBackend`：AVX-512/AVX2/标量 kernel + 线程池 |
+| `irvc-vulkan` | `VulkanBackend`：ash 绑定 + SPIR-V shader + 缓冲区管理 |
+| `irvc-graph` | `Graph::from_onnx`、`Graph::run(inputs, placement)`；宿主算子实现；张量位置搬运；BN 折叠 |
+| `irvc-pipeline` | 音频（WAV 读写、重采样、反射填充、DC 阻断）、ContentVec/RMVPE/Generator 阶段封装、mel、F0 解码、中值滤波、Faiss IVFFlat 读取与检索、RMS/峰值后处理、参数与模型元数据读取 |
+| `irvc-cli` | `irvc-v2` 二进制：`convert`、`bench` |
+
+关键内部数据：
+- `Tensor { shape: Vec<usize>, dtype: DType, data: TensorData }`，`DType` ∈ {F32, I64, I32, Bool, U8}。
+- `Params`（离线参数）：`pitch, index_rate, protect, rms_mix_rate, filter_radius, rnd_seed`，默认来自 fixtures/golden/params.json，可被 CLI 覆盖。
+- `ModelMeta`：读 `model.toml`（`sample_rate`, `feature_dim`, `f0_method`, `index_path` 等，手写最小 TOML 解析）。
+- 线性索引：解析 Faiss `IwFl` 文件（fourcc, d, nlist, quantizer flat, invlists, ids）。检索时把全部向量重建为连续 `f32[n][768]`（137494×768 ≈ 422 MB），用 f32 内积距离实现的 L2 搜索（top_k=8）在 CPU 多线程扫描；与参考 `apply_index` 语义一致（`1/(d²+1e-8)` 加权，索引行尾复用 skip）。
+- 权重来源：三个 `.onnx` 的 initializer；只有 `model.toml` 中的模型名/采样率等是外部元数据。
+
+## 批次
+
+| 批次 | 内容 | 红测试落点 |
+|---|---|---|
+| B0 | 文档（规格/设计/纲要）+ workspace 骨架 + `irvc-core` + `irvc-onnx` | ONNX 解析测试：三模型节点/initializer 计数，`linxi.generator_io` 一致 |
+| B1 | `irvc-graph` + `irvc-cpu`（核心算子：conv1d/2d、convtranspose、matmul/gemm、点面、shape 族） | 阶段一致性：ContentVec 输出 vs `feats_raw.npy`；RMVPE salience/解码 vs golden pitchf；Generator 输出 vs `out_pre_rms.npy` |
+| B2 | `irvc-pipeline` 离线全链 + Faiss 检索 + WAV/重采样/mel/F0 解码/后处理 + `irvc-cli convert` | 全链 golden B1（cpu）：`max_abs_diff<0.05`, `SNR>=20`, `r>=0.98`；输出长度不变量；cpu bitwise 确定性 |
+| B3 | `irvc-vulkan` 生成器后端（conv1d/convtranspose1d/matmul/点面/激活/softmax）+ 混合装配 | generator vs `out_pre_rms.npy`（vulkan）；全链 B1（vulkan/hybrid）；无设备/不支持算子报错不静默 |
+| B4 | `bench` 命令、性能门禁、审计、纲要更新 | 性能门禁：cpu RTF≤0.50、hybrid≤0.25、vulkan T=600≤800ms、hybrid T=34≤30ms |
+
+## 条款与红测试落点
+
+| 规格条款 | 测试 |
+|---|---|
+| 输出长度、采样率与输入一致 | `offline_length_matches_input` |
+| ContentVec 与 golden 一致 | `stage_contentvec_parity`（ignored，需模型） |
+| RMVPE mel+decode 与 golden 一致 | `stage_rmvpe_parity`（ignored） |
+| Generator 与 golden 一致 | `stage_generator_parity`（ignored） |
+| 离线全链 cpu B1 | `offline_v1_cpu_golden_b1`（ignored） |
+| 离线全链 hybrid/vulkan B1 | `offline_v2_hybrid_golden_b1`, `offline_v3_vulkan_golden_b1`（ignored） |
+| cpu 确定性 | `offline_cpu_deterministic`（ignored） |
+| 后端不可用/缺模型/维度不符报错 | `errors_are_explicit`（单测，不需模型） |
+| 性能门禁 | `bench` CLI 输出 + 报告数值 |
+| 核心边界：无 ONNX Runtime / 无 wgpu 依赖 | `cargo tree` 检查 + 报告 |
+
+## 不改动的实现
+
+无（全新工作区，不迁移旧代码）。
