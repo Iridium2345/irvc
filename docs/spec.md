@@ -35,10 +35,11 @@
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `params.json`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
 - 阶段一致性：`feats_raw`、`feats`、`pitch`、`pitchf`、`out_pre_rms` 与 `fixtures/golden/*.npy` 对齐，逐阶段记录数值。
-- 性能门禁（`bench` 命令在参考输入上输出；同机 12 线程 CPU）：
-  - `cpu` 离线 RTF ≤ 0.50；
-  - `hybrid` 离线 RTF ≤ 0.25；
-  - `vulkan` 生成器 T=600 单次 ≤ 800 ms；`hybrid` 生成器 T=34 单窗 ≤ 30 ms。
+- 性能门禁（实时口径：0.33 s 窗 / 每 hop；`bench --scenario realtime` 输出各阶段耗时与 hop 墙钟；同机 12 核 taskset）：
+  - 窗口形状：ContentVec 5280 样本（16 kHz）、RMVPE T=64、Generator T=34；
+  - `cpu` hop 墙钟 = max(features, f0) + generator ≤ 330 ms（RTF ≤ 1.0）；
+  - `hybrid` hop 墙钟 ≤ 165 ms（RTF ≤ 0.5）；
+  - `vulkan` hop 墙钟 ≤ 165 ms（RTF ≤ 0.5）。
 
 ## 接口
 
@@ -58,9 +59,10 @@ irvc-v2 convert --input <wav> --output <wav>
 ```
 irvc-v2 bench --model-dir <dir> --share-dir <dir>
     [--backend cpu|vulkan|hybrid]
-    [--window-samples <n>] [--frames <T>] [--reps <n>]
+    [--scenario realtime]
+    [--window-samples <n>] [--frames <T>] [--rmvpe-frames <n>] [--reps <n>]
 ```
-输出每个阶段与每个后端的耗时与 GFLOP/s。
+输出每个阶段与每个后端的耗时与 GFLOP/s；`--scenario realtime` 额外输出 hop 墙钟（`hop_ms`/`front_ms`/`generator_ms`/`rtf`/`gate=pass|over-budget`）。
 
 ### 库接口（概念；具体签名在设计定）
 - `Backend`：后端能力枚举（CPU / Vulkan）与构造入口；

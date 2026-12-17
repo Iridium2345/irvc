@@ -351,13 +351,38 @@ fn default_dir(env: &str, fallback: &str) -> std::path::PathBuf {
         .unwrap_or_else(|_| fallback.into())
 }
 
+/// Bench scenario: which window shapes to use and what the hop budget is.
+#[derive(Clone, Copy)]
+struct Scenario {
+    name: &'static str,
+    window: usize,
+    frames: usize,
+    rmvpe_frames: usize,
+    hop_ms: f64,
+}
+
+impl Scenario {
+    fn parse(name: &str) -> Result<Self> {
+        match name {
+            "realtime" => Ok(Self {
+                name: "realtime",
+                window: 5280,
+                frames: 34,
+                rmvpe_frames: 64,
+                hop_ms: 330.0,
+            }),
+            other => Err(Error::params(format!("unknown scenario `{other}`"))),
+        }
+    }
+}
+
 fn bench_stage(
     label: &str,
     graph: &Graph,
     feeds: &HashMap<String, Tensor>,
     backend: &dyn Backend,
     reps: usize,
-) -> Result<()> {
+) -> Result<f64> {
     let counting = Counting::new(backend);
     let _ = graph.run(feeds, &counting)?;
     let flops = counting.total();
@@ -376,7 +401,7 @@ fn bench_stage(
         "stage={label} backend={} best_ms={best_ms:.1} gflops={gflops:.1}",
         backend.kind().name()
     );
-    Ok(())
+    Ok(best_ms)
 }
 
 /// Entry point for `irvc-v2 bench`.
@@ -384,8 +409,10 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
     let mut model_dir = default_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi");
     let mut share_dir = default_dir("IRVC_V2_SHARE_DIR", "../deploy/onnx-e2e");
     let mut backend_name = "cpu".to_string();
+    let mut scenario: Option<Scenario> = None;
     let mut window = 16000usize;
     let mut frames = 64usize;
+    let mut rmvpe_frames_override: Option<usize> = None;
     let mut reps = 3usize;
     let mut i = 0usize;
     while i < args.len() {
@@ -393,6 +420,7 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
             "--model-dir" => model_dir = arg_val(args, &mut i, "--model-dir")?.into(),
             "--share-dir" => share_dir = arg_val(args, &mut i, "--share-dir")?.into(),
             "--backend" => backend_name = arg_val(args, &mut i, "--backend")?.clone(),
+            "--scenario" => scenario = Some(Scenario::parse(arg_val(args, &mut i, "--scenario")?)?),
             "--window-samples" => {
                 window = arg_val(args, &mut i, "--window-samples")?
                     .parse()
@@ -403,6 +431,13 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
                     .parse()
                     .map_err(|_| Error::params("bad --frames"))?
             }
+            "--rmvpe-frames" => {
+                rmvpe_frames_override = Some(
+                    arg_val(args, &mut i, "--rmvpe-frames")?
+                        .parse()
+                        .map_err(|_| Error::params("bad --rmvpe-frames"))?,
+                )
+            }
             "--reps" => {
                 reps = arg_val(args, &mut i, "--reps")?
                     .parse()
@@ -411,6 +446,14 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
             other => return Err(Error::params(format!("unknown option `{other}`"))),
         }
         i += 1;
+    }
+    if let Some(sc) = scenario {
+        window = sc.window;
+        frames = sc.frames;
+        rmvpe_frames_override = Some(sc.rmvpe_frames);
+        if !args.iter().any(|a| a == "--reps") {
+            reps = 5;
+        }
     }
     let cpu = CpuBackend;
     let vk: Option<VulkanBackend> = match backend_name.as_str() {
@@ -443,10 +486,11 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
         "source".to_string(),
         Tensor::new_f32(vec![1, 1, window], cv_in)?,
     );
-    bench_stage("contentvec", &cv, &cv_feeds, cv_b, reps)?;
+    let cv_ms = bench_stage("contentvec", &cv, &cv_feeds, cv_b, reps)?;
 
     let mut r_feeds = HashMap::new();
-    let r_frames = 32 * frames.div_ceil(32);
+    let r_base = rmvpe_frames_override.unwrap_or(frames);
+    let r_frames = 32 * r_base.div_ceil(32);
     let r_in: Vec<f32> = (0..128 * r_frames)
         .map(|k| ((k as f32) * 0.003).sin() * 0.1)
         .collect();
@@ -454,7 +498,7 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
         "input".to_string(),
         Tensor::new_f32(vec![1, 128, r_frames], r_in)?,
     );
-    bench_stage("rmvpe", &rmvpe, &r_feeds, f0_b, reps)?;
+    let f0_ms = bench_stage("rmvpe", &rmvpe, &r_feeds, f0_b, reps)?;
 
     let mut g_feeds = HashMap::new();
     let phone: Vec<f32> = (0..frames * 768)
@@ -484,6 +528,29 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
         "rnd".to_string(),
         Tensor::new_f32(vec![1, 192, frames], rnd)?,
     );
-    bench_stage("generator", &generator, &g_feeds, gen_b, reps)?;
+    let gen_ms = bench_stage("generator", &generator, &g_feeds, gen_b, reps)?;
+    if let Some(sc) = scenario {
+        report_scenario(sc, &backend_name, cv_ms, f0_ms, gen_ms);
+    }
     Ok(0)
+}
+
+fn report_scenario(sc: Scenario, backend: &str, cv_ms: f64, f0_ms: f64, gen_ms: f64) {
+    let front = cv_ms.max(f0_ms);
+    let hop_ms = front + gen_ms;
+    let budget_ms = match backend {
+        "cpu" => sc.hop_ms,
+        _ => sc.hop_ms / 2.0,
+    };
+    let rtf = hop_ms / sc.hop_ms;
+    let verdict = if hop_ms <= budget_ms {
+        "pass"
+    } else {
+        "over-budget"
+    };
+    println!(
+        "scenario={} backend={} window={} frames={} rmvpe_frames={} hop_ms={hop_ms:.1} \
+         front_ms={front:.1} generator_ms={gen_ms:.1} budget_ms={budget_ms:.1} rtf={rtf:.3} gate={verdict}",
+        sc.name, backend, sc.window, sc.frames, sc.rmvpe_frames
+    );
 }
