@@ -212,5 +212,18 @@ fn stage_rmvpe_parity() -> Result<()> {
     eprintln!(
         "rmvpe parity: pitchf max_abs_diff={mad:.6} snr_db={snr:.2} pearson_r={pr:.6}; pitch mismatches={mismatches}/{tlen}"
     );
+    let worst = r
+        .iter()
+        .zip(pf)
+        .map(|(&a, &b)| (a - b).abs() / a.abs().max(1.0))
+        .fold(0.0f32, f32::max);
+    assert!(
+        worst <= 1e-3,
+        "rmvpe pitchf relative error {worst} exceeds 0.1% tolerance"
+    );
+    assert_eq!(
+        mismatches, 0,
+        "rmvpe pitch integer frames must match golden"
+    );
     Ok(())
 }
