@@ -6,6 +6,9 @@ mod launch;
 mod pipeline;
 mod record;
 
+#[cfg(test)]
+mod limit_tests;
+
 use irvc_backend::DevTensor;
 use irvc_core::{Error, Result};
 

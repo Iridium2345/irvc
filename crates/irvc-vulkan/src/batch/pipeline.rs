@@ -97,6 +97,7 @@ impl VkCtx {
         if !self.batch_open {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         unsafe {
             self.dev
                 .device
@@ -120,9 +121,11 @@ impl VkCtx {
                 .reset_descriptor_pool(self.desc_pool, vk::DescriptorPoolResetFlags::empty())
                 .map_err(|e| verr("reset descriptor pool", e))?;
         }
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.batch_open = false;
         self.batch_dispatches = 0;
         self.sets_used = 0;
+        self.batch_limit = crate::vk::adapt_limit(self.batch_limit, ms);
         SharedStats::bump(&self.dev.stats.batches);
         self.recycle_pending();
         Ok(())

@@ -10,7 +10,7 @@ use crate::vk::{MAX_SETS, PUSH_WORDS, SharedStats, VkCtx};
 impl VkCtx {
     pub(super) fn record(&mut self, d: &Dispatch<'_>, out_bufs: &[vk::Buffer]) -> Result<()> {
         let pipeline = self.pipeline(d.shader)?;
-        if self.sets_used >= MAX_SETS {
+        if self.sets_used >= MAX_SETS || self.batch_dispatches >= self.batch_limit {
             self.flush()?;
         }
         self.ensure_batch()?;

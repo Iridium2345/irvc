@@ -8,7 +8,7 @@ use ash::vk;
 use irvc_core::Result;
 
 use super::shared::Shared;
-use super::{MAX_SETS, VkCtx, verr};
+use super::{BATCH_INITIAL_DISPATCHES, MAX_SETS, VkCtx, verr};
 
 fn create_desc_pool(device: &ash::Device) -> Result<vk::DescriptorPool> {
     let sizes = [vk::DescriptorPoolSize::default()
@@ -55,5 +55,6 @@ pub(super) fn create_ctx(
         batch_open: false,
         batch_dispatches: 0,
         sets_used: 0,
+        batch_limit: BATCH_INITIAL_DISPATCHES,
     })
 }

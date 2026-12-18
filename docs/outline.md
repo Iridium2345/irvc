@@ -38,14 +38,13 @@
 
 - 选 Rust；不引入 ONNX Runtime / wgpu / IREE / OpenVINO；自有 ONNX protobuf 解析、图执行与 CPU/Vulkan 内核。
 - 重计算算子（Conv/ConvTranspose/MatMul/Gemm/LayerNorm/Softmax/InstanceNorm/AveragePool/GRU/Unary/Binary/Reduce/Resize，以及 F32 且 rank ≤ 6、元素数 > 0 时的 Equal/Less/Greater/Where/CumSum/BatchNormalization）与数据搬运算子（Pad 的 constant 模式、Slice、Transpose、Concat、Gather、Split）按节点路由到所选后端；数据搬运算子在 F32 数据、rank ≤ 6、输出元素数 > 0 且参数可在宿主取得时在设备执行（结果与宿主实现逐位一致），否则仍在宿主执行；`ReduceMean`/`ReduceSum` 只接设备输入，宿主产出的常量链留在宿主。形状/元数据算子（Shape/Reshape/Unsqueeze/Squeeze 走视图；Cast/Expand/ConstantOfShape/ScatterND/Range/Random 等）在宿主执行，`Cast`（to=F32）与 `RandomNormalLike` 只读形状或走视图。后端实现 `DeviceExec` 时，图执行器把重计算算子的输入/输出留在设备上（图输入每 run 上传、权重跨 run 缓存、图输出一次性下载），宿主算子边界按需显式下载/上传；无 `DeviceExec` 的后端（`CpuBackend`）保持宿主张量路径。
-- Vulkan 设备缓冲选 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` 内存类型（实测读回 16-20 GB/s，未缓存型仅 0.2 GB/s），着色器参数用 push constant（≤32 个 u32），同一批内多次派发共享一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传/批满）刷新等待栅栏。执行上下文数取所选 compute 队列家族的队列数（上限 4）；持有张量句柄的 slot 在共享槽表里，任何上下文的队列都能使用同一缓冲。
+- Vulkan 设备缓冲选 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` 内存类型（实测读回 16-20 GB/s，未缓存型仅 0.2 GB/s），着色器参数用 push constant（≤32 个 u32），同一批内多次派发共享一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传/批满）刷新等待栅栏。每批的派发上限由 `adapt_limit` 按上一批实测提交耗时自适应（预算 250 ms；超预算减半、远低于预算加倍、下限 8、上限 `MAX_SETS`=1024），使单次队列提交的运行时间远低于驱动看门狗（实测单批超过 ~2 s 会触发 radv context lost）。执行上下文数取所选 compute 队列家族的队列数（上限 4）；持有张量句柄的 slot 在共享槽表里，任何上下文的队列都能使用同一缓冲。
 - `Graph::run` 每次运行重置图内 RNG 状态，保证重复运行确定性。
 - 目标设备：AMD Ryzen AI 9 HX 370（AVX-512）+ Radeon 890M（Vulkan RADV）。
 
 ## 未决
 
 - 实时性能门禁（`bench --scenario realtime`，预算每 hop）：阶段口径 `cpu` 198.0（≤200，通过）、`hybrid` 107.3（≤90，超）、`vulkan` 160.5（≤90，超）；跨 hop 流水线口径 `cpu` 153.9（≤180，通过）、`hybrid` 96.4（≤50，超）、`vulkan` 212.2（≤50，超）。可继续：cpu rmvpe Conv 并行度（1→12 核 1.51×）与权重流式带宽；生成器 GPU 效率（~534–584 GFLOP/s）；Vulkan 前端 contentvec/rmvpe 走 vulkan 时 front 100.6 ms；`RandomNormalLike` 输出上传。
-- `offline_v3_vulkan_golden_b1` 在基线 `ec2b183` 与 `275c714` 均失败（基线 SIGSEGV/context lost）；本轮探针定位：长输入（≥~390 帧、n≥125400 样本）的 vk contentvec 单 batch（655 派发，未中途 flush）返回全零/垃圾，`IRVC_FLUSH_EVERY<=576` 时正确——缺陷在长序列单批执行的路径，需单独批次修复。
 - `Tensor` 的 `Reshape`/`Unsqueeze`/`Squeeze` 仍复制数据（contentvec Reshape ~0.8ms）；消除需共享存储视图，属架构级改动。
 - 实时链路（里程碑 2）尚未开始；`HopPipeline::run` 为其调度骨架。
 - 同图内 CPU/GPU 数据并行切分实测为负收益（见上），不启用。
