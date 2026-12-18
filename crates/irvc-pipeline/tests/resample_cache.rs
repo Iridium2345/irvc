@@ -1,7 +1,9 @@
 //! Resample phase-table contract tests: bitwise parity with the direct formula.
 
+use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard};
 
+use irvc_pipeline::pipeline::clear_caches;
 use irvc_pipeline::resample;
 
 /// The resample table cache is process-global; tests that inspect it must not
@@ -137,6 +139,36 @@ fn phase_table_rows_are_bounded() {
     assert!(
         rows <= resample::MAX_PHASE_ROWS,
         "row cache must stay bounded, got {rows}"
+    );
+}
+
+#[test]
+fn lru_keeps_reused_phases_built_once() {
+    let _g = serial();
+    clear_caches();
+    // 11025->40000 spreads its phases over more distinct values than the row
+    // cap, so a long call must evict rows it is still using. Recurring phases
+    // stay hot under LRU and are built exactly once; FIFO drops them and
+    // rebuilds them later in the same call.
+    let input = signal(40000);
+    let _ = resample::resample(&input, 11025, 40000).expect("resample");
+    let ratio = 40000.0f64 / 11025.0f64;
+    let n_out = resample::output_len(input.len(), 11025, 40000);
+    let mut distinct: HashSet<u64> = HashSet::new();
+    for n in 0..n_out {
+        let t = n as f64 / ratio;
+        distinct.insert((t - t.floor()).to_bits());
+    }
+    assert!(
+        distinct.len() > resample::MAX_PHASE_ROWS,
+        "test input must exceed the row cap, got {} distinct phases",
+        distinct.len()
+    );
+    let builds = resample::cached_phase_builds(11025, 40000).expect("pair cached");
+    assert_eq!(
+        builds,
+        distinct.len(),
+        "each distinct phase must be built once under LRU"
     );
 }
 

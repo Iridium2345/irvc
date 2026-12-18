@@ -6,7 +6,7 @@
 //! pair and reused across calls; the output accumulation keeps the original
 //! order so results are bitwise identical to computing the weights inline.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use irvc_core::{Error, Result};
@@ -16,7 +16,8 @@ const KAISER_BETA: f64 = 10.0;
 const CUTOFF_SCALE: f64 = 0.96;
 /// Sample-rate pairs kept in the process-local table cache.
 const MAX_TABLES: usize = 8;
-/// Phase rows kept per sample-rate pair; oldest rows are evicted beyond this.
+/// Phase rows kept per sample-rate pair; least-recently-used rows are evicted
+/// beyond this.
 pub const MAX_PHASE_ROWS: usize = 4096;
 
 fn bessel_i0(x: f64) -> f64 {
@@ -56,11 +57,41 @@ struct ResampleTable {
     rows: Mutex<Rows>,
 }
 
-/// Phase rows of one table with insertion-order keys for FIFO eviction.
+/// Phase rows of one table, evicted least-recently-used past the cap.
 #[derive(Default)]
 struct Rows {
-    map: HashMap<u64, Arc<Row>>,
-    order: VecDeque<u64>,
+    map: HashMap<u64, Entry>,
+    tick: u64,
+    builds: usize,
+}
+
+struct Entry {
+    row: Arc<Row>,
+    tick: u64,
+}
+
+impl Rows {
+    fn touch(&mut self, key: u64) -> Option<Arc<Row>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let e = self.map.get_mut(&key)?;
+        e.tick = tick;
+        Some(Arc::clone(&e.row))
+    }
+
+    fn insert(&mut self, key: u64, row: Arc<Row>) {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.insert(key, Entry { row, tick });
+        self.builds += 1;
+        while self.map.len() > MAX_PHASE_ROWS {
+            let victim = self.map.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| *k);
+            let Some(victim) = victim else {
+                break;
+            };
+            self.map.remove(&victim);
+        }
+    }
 }
 
 impl ResampleTable {
@@ -86,8 +117,8 @@ impl ResampleTable {
 
     fn row(&self, frac: f64) -> Arc<Row> {
         let key = frac.to_bits();
-        if let Some(r) = lock(&self.rows).map.get(&key) {
-            return Arc::clone(r);
+        if let Some(r) = lock(&self.rows).touch(key) {
+            return r;
         }
         let mut w = Vec::with_capacity(self.window.len());
         let mut wsum = 0.0f64;
@@ -99,17 +130,10 @@ impl ResampleTable {
         }
         let row = Arc::new(Row { w, wsum });
         let mut rows = lock(&self.rows);
-        if let Some(existing) = rows.map.get(&key) {
-            return Arc::clone(existing);
+        if let Some(existing) = rows.touch(key) {
+            return existing;
         }
-        rows.map.insert(key, Arc::clone(&row));
-        rows.order.push_back(key);
-        while rows.map.len() > MAX_PHASE_ROWS {
-            let Some(victim) = rows.order.pop_front() else {
-                break;
-            };
-            rows.map.remove(&victim);
-        }
+        rows.insert(key, Arc::clone(&row));
         row
     }
 }
@@ -142,6 +166,15 @@ pub fn cached_phase_rows(in_sr: u32, out_sr: u32) -> Option<usize> {
     let tables = lock(TABLES.get_or_init(|| Mutex::new(Vec::new())));
     let (_, t) = tables.iter().find(|(k, _)| *k == (in_sr, out_sr))?;
     let n = lock(&t.rows).map.len();
+    Some(n)
+}
+
+/// Number of phase rows built for a sample-rate pair since its table was
+/// created (misses), used to observe cache reuse.
+pub fn cached_phase_builds(in_sr: u32, out_sr: u32) -> Option<usize> {
+    let tables = lock(TABLES.get_or_init(|| Mutex::new(Vec::new())));
+    let (_, t) = tables.iter().find(|(k, _)| *k == (in_sr, out_sr))?;
+    let n = lock(&t.rows).builds;
     Some(n)
 }
 

@@ -149,7 +149,7 @@ WAV (tgt_sr)
 2. `OfflinePipeline` 的 `contentvec`/`rmvpe`/`generator` 改为 `Arc<Graph>`，`mel_basis` 为 `Arc<Vec<f32>>`，`index` 为 `Option<Arc<IvfFlatIndex>>`，`meta` 仍按值保存（经缓存取得后克隆）。缓存 `Arc<Graph>` 即同时复用图内的设备常驻权重与小型常量缓存。
 3. `bench` 的三次阶段加载改为同一个 `cached_graph(path, 42)`；`bench_pipeline` 的 `OfflinePipeline::load` 走同一缓存，`--params` 种子为 42 时三次阶段加载与流水线加载共用同一批 Graph 实例（同一次 bench 三张图只读一遍）。
 4. `clear_caches()` 清空四类产物缓存、resample 表，并调用 `irvc_cpu::conv::clear_pack_cache()`。测试用它隔离状态，长驻进程可用它释放内存。
-5. resample：每次调用先按原算式收集输出样本的分数相位（`frac.to_bits()`），锁住 `(in_sr, out_sr)` 的表按需补算缺失相位行（权值向量与归一化和），解锁后按原循环顺序累加输出；表按采样率对缓存，最多 8 对，超出淘汰最旧；每张表的相位行也有上限 `MAX_PHASE_ROWS`=4096，超出按插入顺序淘汰最旧行（重新遇到时重算，结果不变）。
+5. resample：每次调用先按原算式收集输出样本的分数相位（`frac.to_bits()`），锁住 `(in_sr, out_sr)` 的表按需补算缺失相位行（权值向量与归一化和），解锁后按原循环顺序累加输出；表按采样率对缓存，最多 8 对，超出淘汰最旧；每张表的相位行也有上限 `MAX_PHASE_ROWS`=4096，超出按最近最少使用（LRU）淘汰最久未用的行（重新遇到时重算，结果不变），命中时刷新该行的时间戳；`cached_phase_builds` 观测每表累计构建次数。
 6. deconv 打包：`deconv1d::pack_weights` 与 `deconv2d_weight::phase_weights`（从 `deconv2d_job` 拆出的打包路径，由 `Job::run` 调用）改为经 `irvc_cpu::conv::pack_cache::get_or_pack` 取打包权重（`Arc<Vec<f32>>`），几何参数入键（2D 键含两轴各自的 tap 数与分轴 tag；轴拆分不同即不同键）；结果切片按原顺序喂给 `dense_product`（或 1D 的 `run_batch`）。
 7. STFT / F0 常量：`mel::log_mel` 用进程级 `OnceLock` 的 `Fft`（FFT_SIZE）与 Hann 窗；`f0::decode_f0` 用 `OnceLock` 的 cents 映射切片。
 8. `IvfFlatIndex::search` 用 `irvc_cpu::par::par_chunks` 并行：每行 `search_one` 的结果先写到 `Vec<Vec<(f32, i64)>>` 的对应槽，再顺序摊平到 `dist`/`ids`（与串行顺序一致）。
@@ -160,7 +160,7 @@ WAV (tgt_sr)
 |---|---|
 | `irvc-pipeline/src/pipeline/cache.rs`（新） | `Stamp`、`Table<K, V>`（FIFO 表）、`cached_graph/cached_index/cached_meta/cached_basis`、`clear`；容量常量 `MAX_GRAPHS=8`/`MAX_INDEXES=2`/`MAX_METAS=8`/`MAX_BASES=4`；`Stamp::of` 取不到键时报 `Error::Io`（不静默绕过缓存） |
 | `irvc-pipeline/src/pipeline/{load,mod,stages}.rs` | `load` 走缓存；`OfflinePipeline` 字段改 `Arc`；`stages` 适配 `Arc` 解引用 |
-| `irvc-pipeline/src/resample.rs` | `ResampleTable { half, fc, window, rows: Mutex<Rows> }`、`Rows { map: HashMap<u64, Arc<Row>>, order: VecDeque<u64> }`、`Row { w: Vec<f64>, wsum: f64 }`；`static TABLES: OnceLock<Mutex<Vec<((u32,u32), Arc<ResampleTable>)>>>`，上限 8 对；每表行数上限 `MAX_PHASE_ROWS`=4096，FIFO 淘汰 |
+| `irvc-pipeline/src/resample.rs` | `ResampleTable { half, fc, window, rows: Mutex<Rows> }`、`Rows { map: HashMap<u64, Entry>, tick: u64, builds: usize }`（`Entry { row: Arc<Row>, tick: u64 }`）、`Row { w: Vec<f64>, wsum: f64 }`；`static TABLES: OnceLock<Mutex<Vec<((u32,u32), Arc<ResampleTable>)>>>`，上限 8 对；每表行数上限 `MAX_PHASE_ROWS`=4096，LRU 淘汰（命中刷新 tick，超限时淘汰 tick 最小者）；`cached_phase_rows`/`cached_phase_builds`/`cached_pair_count` 供观测 |
 | `irvc-pipeline/src/mel.rs` | `OnceLock<Fft>` 与 `OnceLock<Vec<f32>>`（Hann） |
 | `irvc-pipeline/src/f0.rs` | `OnceLock<Vec<f32>>`（cents 映射），`cents_mapping()` 返回拷贝，`decode_f0` 用静态切片 |
 | `irvc-pipeline/src/index/search.rs` | `search` 改用 `par::par_chunks`，不再 `thread::scope` |
