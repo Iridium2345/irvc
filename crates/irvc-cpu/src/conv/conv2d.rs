@@ -6,6 +6,10 @@
 //! `[cout_g, K]` weight rows against it. Channel rows of the output stay
 //! contiguous, so the parallel split over channel blocks writes disjoint
 //! slices of `y`.
+//!
+//! The panel and the per-chunk output scratch come from [`crate::scratch`],
+//! which reuses per-thread buffers: allocating and zero-filling them per chunk
+//! dominated the small-conv path.
 
 use irvc_backend::ConvAttr;
 use irvc_core::{Error, Result, Tensor};
@@ -25,7 +29,6 @@ struct Chunk<'a> {
 /// through the shared dense product (row or column-band parallel split).
 fn gemm_chunk(g: &Geom<'_>, ch: &Chunk<'_>, y: &mut [f32], bias: Option<&[f32]>) -> Result<()> {
     let (n_pos, cout, k) = (g.n_pos(), g.cout, g.k());
-    let mut tmp = vec![0.0f32; cout * ch.cn];
     let p = Product {
         a: g.w,
         a_row: k,
@@ -37,27 +40,28 @@ fn gemm_chunk(g: &Geom<'_>, ch: &Chunk<'_>, y: &mut [f32], bias: Option<&[f32]>)
         n: ch.cn,
         k,
     };
-    dense_product(&p, &mut tmp)?;
-    for co in 0..cout {
-        let dst = &mut y[co * n_pos + ch.p0..][..ch.cn];
-        let src = &tmp[co * ch.cn..][..ch.cn];
-        match bias {
-            Some(bs) => {
-                let b = bs[co];
-                for (d, s) in dst.iter_mut().zip(src) {
-                    *d = *s + b;
+    crate::scratch::with_tmp(cout * ch.cn, |tmp| -> Result<()> {
+        dense_product(&p, tmp)?;
+        for co in 0..cout {
+            let dst = &mut y[co * n_pos + ch.p0..][..ch.cn];
+            let src = &tmp[co * ch.cn..][..ch.cn];
+            match bias {
+                Some(bs) => {
+                    let b = bs[co];
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d = *s + b;
+                    }
                 }
+                None => dst.copy_from_slice(src),
             }
-            None => dst.copy_from_slice(src),
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Run one `(batch, group)` slice chunk by chunk.
 fn conv2d_slice(
     geom: &Geom<'_>,
-    panel: &mut [f32],
     chunk: usize,
     y_group: &mut [f32],
     bias: Option<&[f32]>,
@@ -70,13 +74,11 @@ fn conv2d_slice(
     let mut p0 = 0;
     while p0 < n_pos {
         let cn = chunk.min(n_pos - p0);
-        pack_panel(geom, &mut panel[..k * cn], cn, p0);
-        let ch = Chunk {
-            panel: &panel[..k * cn],
-            p0,
-            cn,
-        };
-        gemm_chunk(geom, &ch, y_group, bias)?;
+        crate::scratch::with_panel(k * cn, |panel| -> Result<()> {
+            pack_panel(geom, panel, cn, p0);
+            let ch = Chunk { panel, p0, cn };
+            gemm_chunk(geom, &ch, y_group, bias)
+        })?;
         p0 += cn;
     }
     Ok(())
@@ -103,7 +105,6 @@ pub(super) fn conv2d(x: &Tensor, w: &Tensor, b: Option<&Tensor>, a: &ConvAttr) -
     let (co_pg, k) = (cout / group, cin_g * kh * kw);
     let n_pos = out_h * out_w;
     let chunk = chunk_len(k, n_pos);
-    let mut panel = vec![0.0f32; k * chunk];
     let mut y = vec![0.0f32; n * cout * n_pos];
     for ni in 0..n {
         for g in 0..group {
@@ -123,7 +124,7 @@ pub(super) fn conv2d(x: &Tensor, w: &Tensor, b: Option<&Tensor>, a: &ConvAttr) -
             };
             let y_group = &mut y[(ni * cout + g * co_pg) * n_pos..][..co_pg * n_pos];
             let bias = bs.map(|s| &s[g * co_pg..(g + 1) * co_pg]);
-            conv2d_slice(&geom, &mut panel, chunk, y_group, bias)?;
+            conv2d_slice(&geom, chunk, y_group, bias)?;
         }
     }
     Tensor::new_f32(vec![n, cout, out_h, out_w], y)

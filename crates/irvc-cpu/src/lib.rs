@@ -9,6 +9,7 @@ pub mod math;
 pub mod norm;
 pub mod par;
 pub mod resize;
+pub mod scratch;
 pub mod simd;
 
 use irvc_backend::{

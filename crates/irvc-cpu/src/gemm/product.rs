@@ -33,15 +33,17 @@ fn check(p: &Product<'_>, out_len: usize) -> Result<()> {
 }
 
 /// Compute `rows` output rows starting at `r_base` on the calling thread.
+/// Column tiles are the outer loop so each block of `B` stays hot across the
+/// row blocks that consume it.
 fn tile_rows(p: &Product<'_>, out: &mut [f32], r_base: usize, rows: usize) -> bool {
     let t = tier();
     let (mr, nr) = (t.mr, t.nr);
-    let mut r = 0;
-    while r < rows {
-        let mr_act = (rows - r).min(mr);
-        let mut col = 0;
-        while col < p.n {
-            let nr_act = (p.n - col).min(nr);
+    let mut col = 0;
+    while col < p.n {
+        let nr_act = (p.n - col).min(nr);
+        let mut r = 0;
+        while r < rows {
+            let mr_act = (rows - r).min(mr);
             let job = TileJob {
                 mr: mr_act,
                 nr: nr_act,
@@ -59,9 +61,9 @@ fn tile_rows(p: &Product<'_>, out: &mut [f32], r_base: usize, rows: usize) -> bo
             if tile(&job, &mut out[r * p.n + col..], p.n, 0.0).is_err() {
                 return false;
             }
-            col += nr_act;
+            r += mr_act;
         }
-        r += mr_act;
+        col += nr_act;
     }
     true
 }
