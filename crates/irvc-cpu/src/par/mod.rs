@@ -59,7 +59,7 @@ pub const OVERCOMMIT: usize = 3;
 
 /// Smallest partition worth a worker-pool submission: below this the ~45 us
 /// dispatch latency exceeds the single-thread SIMD work.
-pub const PAR_MIN_ELEMS: usize = 1 << 18;
+pub const PAR_MIN_ELEMS: usize = 1 << 19;
 
 /// Run `f(offset, partition)` over contiguous partitions of `out` in parallel.
 pub fn par_parts<F>(out: &mut [f32], f: F)
