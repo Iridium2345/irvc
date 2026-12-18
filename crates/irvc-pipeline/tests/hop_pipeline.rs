@@ -153,6 +153,31 @@ fn pipelined_run(hp: &HopPipeline<'_>, windows: &[Vec<f32>]) -> Result<(Vec<Vec<
 
 #[test]
 #[ignore = "requires models and golden fixtures"]
+fn hop_pipeline_propagates_stage_error() -> Result<()> {
+    let model = model_dir();
+    if !model.join("linxi.onnx").is_file() || !share_dir().join("rmvpe.onnx").is_file() {
+        eprintln!("skip: models missing");
+        return Ok(());
+    }
+    let params = Params::from_file(&fixtures_dir().join("params.json"))?;
+    let pipe = OfflinePipeline::load(&model, &share_dir(), &fixtures_dir(), params)?;
+    let hp = HopPipeline::new(&pipe);
+    let cpu = CpuBackend;
+    let backends = StageBackends {
+        features: &cpu,
+        f0: &cpu,
+        generator: &cpu,
+    };
+    // A window too short to produce a single frame must fail the whole run
+    // and yield no partial audio.
+    let windows = vec![vec![0.0f32; 8]];
+    let r = hp.run(&backends, HOP_SR, &windows);
+    assert!(r.is_err(), "short hop window must return an error");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires models and golden fixtures"]
 fn hop_pipeline_overlaps_and_matches_serial() -> Result<()> {
     let model = model_dir();
     if !model.join("linxi.onnx").is_file()

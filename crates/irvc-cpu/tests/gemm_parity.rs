@@ -31,6 +31,11 @@ fn matmul_matches_reference() {
         (16, 32, 64),
         (17, 19, 23),
         (128, 96, 48),
+        // Small token counts: fewer row tasks than worker threads, so the
+        // column-band split (`product_cols`) is the path taken.
+        (1, 256, 64),
+        (2, 512, 33),
+        (3, 96, 17),
     ] {
         let a = lcg(&mut seed, m * k);
         let b = lcg(&mut seed, k * n);

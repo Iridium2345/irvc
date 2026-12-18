@@ -36,11 +36,11 @@ WAV (tgt_sr)
 - 张量有放置位置：`Host` 或 `Device(Vulkan)`。节点按算子表选择执行设备：
   - 重计算算子：只在目标后端的设备执行（`cpu` 时 Host；`vulkan`/`hybrid` 时 Device）；
   - 数据搬运算子（Pad 的 constant 模式 / Slice / Transpose / Concat / Gather）：输入数据为 F32、rank ≤ `DEVICE_MAX_RANK`（6）、输出元素数 > 0 且参数可在宿主取得时在设备执行，否则交宿主实现；两条路径共享 `host_ops/plan.rs` 的形状计划与校验，结果逐位一致；
-  - 元数据/形状类算子（Shape/Reshape/Unsqueeze/Squeeze/Cast/Where/比较/Expand/ConstantOfShape/CumSum/ScatterND/Range/Split/BatchNormalization 等，张量小）：宿主执行，需要时下载/上传；`Shape`/`Reshape`/`Unsqueeze`/`Squeeze` 与同 dtype 的 `Cast` 在设备张量上只换形状并保留缓冲；
+  - 元数据/形状类算子（Shape/Reshape/Unsqueeze/Squeeze/Cast/Where/比较/Expand/ConstantOfShape/CumSum/ScatterND/Range/Split/BatchNormalization 等，张量小）：宿主执行，需要时下载/上传；`Shape`/`Reshape`/`Unsqueeze`/`Squeeze` 与同 dtype 的 `Cast` 在设备张量上只换形状并保留缓冲；`Split` 在 F32 数据、rank ≤ 6、尺寸完整（sizes 输入或 `split` 属性或均分）时在设备执行（逐输出切片，与宿主结果逐位相同）；
   - 节点需要的张量不在目标位置时自动搬运（显式 copy，不改变数值）。
 - 每个图的输出回宿主供管线使用。
 - 后端 trait 覆盖图里出现的重计算算子：`conv`（1D/2D）、`conv_transpose`（1D/2D）、`matmul`、`gemm`、`layer_norm`、`softmax`、`instance_norm`、`batch_norm`（折叠进 Conv 由图优化器预折叠，见下）、`average_pool`、`gru`、`resize`、以及逐元素/广播族：`add/sub/mul/div/neg/exp/pow/sqrt/erf/tanh/sigmoid/relu/leaky_relu/sin`、`pad/concat/slice/transpose/reshape/unsqueeze/gather/cast/scatter_nd/cumsum/random_uniform/random_normal_like`。
-- 图优化（加载时一次性）：将 RMVPE 的 `Conv → BatchNormalization` 折叠为 Conv 权重/偏置（语义不变，误差仅浮点舍入）；不再做其他改写。
+- 图优化（加载时一次性）：无；`BatchNormalization` 保持宿主算子实现（未折叠进 Conv）。
 
 ### 性能与并行
 - CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；多线程走常驻工作线程池（`par/pool.rs`，`OnceLock` 首次使用时创建，调用方按行块提交、阻塞等完成并把任务 panic 回抛；工作线程内的嵌套切分内联执行）。`par::task_rows` 决定每任务行数。
@@ -53,7 +53,7 @@ WAV (tgt_sr)
   - average_pool：`norm.rs` 的 `pool2x2` 快路径（kh=kw=sh=sw=2、pads 全 0，常数除数 4）与 `pool_general`（按 oh 预判有效输入行，分母只计有效元素）。
   - 2D ConvTranspose、LayerNorm、Softmax、元素级、resize：保持原直接实现。
 - Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant（≤32 个 u32）传形状参数；conv / convtranspose / gemm 为共享内存分块隐式 GEMM（每工作组 64 通道 × 64 空间位置，16×16 线程，每线程 4×4 寄存器块，TK=16，共享缓存 65 步长填充）；pad/slice/transpose/copy/gather 是 1-D 数据搬运算符（pad/slice/transpose 限 rank ≤ 6，逐维形状、步长与偏移进 push constant；copy 负责 Concat 的逐输入块写入；gather 按 u32 词索引缓冲定位）；matmul 与 gemm 共用同一个批量 GEMM shader；其余 shader（逐元素/norm/池化/resize/gru）为 1-D 线程映射。
-- Vulkan 缓冲与同步：设备张量句柄带 owner/id/shape 与引用计数；缓冲来自最适配池（批量刷新后回收复用）；管线按 shader 缓存并共享一个 `vk::PipelineCache`；同一批内多派发录进一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（64 个描述符集或批内溢出）时提交并等待栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。`Concat` 先分配输出槽再用 copy shader 逐输入写入同一缓冲（`launch_into`）；`Gather` 把归一化索引以 u32 词写入普通设备槽（每槽元素 4 字节，只由 gather shader 读取，随句柄释放）；`VkStats::uploads` 计入这些索引槽写入。
+- Vulkan 缓冲与同步：设备张量句柄带 owner/id/shape 与引用计数；缓冲来自最适配池（批量刷新后回收复用）；管线按 shader 缓存并共享一个 `vk::PipelineCache`；同一批内多派发录进一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（1024 个描述符集或批内溢出）时提交并等待栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。`Concat` 先分配输出槽再用 copy shader 逐输入写入同一缓冲（`launch_into`）；`Gather` 把归一化索引以 u32 词写入普通设备槽（每槽元素 4 字节，只由 gather shader 读取，随句柄释放）；`VkStats::uploads` 计入这些索引槽写入。
 - 图内放置：后端实现 `DeviceExec` 时，图执行器把重计算算子与数据搬运算子的输入/输出留在设备上（图输入/每 run 临时上传一次、initializer 跨 run 缓存、图输出一次性下载），宿主算子边界按需显式搬运；`Identity`/`Shape`/`Cast`/`Reshape`/`Unsqueeze`/`Squeeze` 在设备张量上用视图句柄完成，不搬运数据。
 - 阶段并行：`hybrid` 下 ContentVec 与 RMVPE 用两线程并行（输入互不依赖），Generator 用 Vulkan 执行。
 
@@ -104,41 +104,34 @@ WAV (tgt_sr)
 
 ## 性能工程（2026-12-18，四线）
 
-### 流程
+### 落地状态
 
-- **A 跨 hop 流水线**：`irvc-pipeline` 新增 `hop` 模块（`HopPipeline::run`）：输入 hop 窗口序列，内部两个工作线程——front 线程按 hop 顺序算 `feats/pitch/pitchf`（ContentVec + RMVPE 并发 + index + protect + rnd），generator 线程消费队列里 front 结果并跑 generator；队列深度 2（front 提前 1 hop）。front 阶段遇错就停下传回错误；不产出部分结果。
-- **B CPU 权重流式内核**：`irvc-cpu` 的 `product` / `conv1d` / `conv2d` 增加权重分块：权重矩阵按 K 切成 L2 能装下的块，块内一次读完、块间复用活动集；并行切分从“只按输出行”改成“按输出行×列块”，保证小 m GEMV（contentvec 的 [1,T,768] × [768,768]）能把带宽摊到所有线程。
-- **C Vulkan 批次**：`MAX_SETS` 从 64 提到足够容纳 host 边界之间全部 dispatcher 的值（描述符池按需扩容）；`bind_and_dispatch` 每派发一次全内存屏障改为仅在同批内存在依赖时插入；`BatchNormalization` 在图加载期折叠进前驱 Conv（与已有 `Conv+BN` 折叠同一路径），`Where`/`Split`/`Equal`/`CumSum`/`RandomNormalLike`/`ConstantOfShape` 下沉到设备 shader。
-- **D 同图 CPU/GPU 并行**：`irvc-graph` 的 `Graph::run` 接受可选第二后端；放置决策对重算子用估算代价（FLOP / 带宽）决定主次设备；大 Conv/MatMul 按输出通道块拆成两个子任务并行提交给 CPU 与 GPU，结果拼回同一张量。
+| 线 | 状态 | 落地内容 |
+|---|---|---|
+| A 跨 hop 流水线 | 已落地 | `irvc-pipeline/src/pipeline/hop.rs`（`HopPipeline::run`）：front 工作线程 + generator 调用线程，有界队列深度 2；`stages::run_features/run_f0` 增加 `pad_seconds` 参数（离线 3 s，hop 0）；`bench --scenario realtime` 输出 `pipeline` 行 |
+| B CPU 权重流式内核 | 部分落地 | `gemm/product.rs`：行任务数不足线程数时按列带并行切分（`product_cols`/`tile_cols`/`col_band`）；`conv/conv2d.rs` 走共享 `dense_product`；2D ConvTranspose 按输出相位分解（`deconv2d.rs` + `deconv2d_job.rs`）；1D conv 未改 |
+| C Vulkan 批次与宿主边界 | 部分落地 | `vk/mod.rs`：`MAX_SETS` 64→1024（描述符池同扩）；`device_data/split.rs`：`Split` 走设备逐输出切片（尺寸取 sizes 输入，次 `split` 属性，再三等分；校验输出个数与尺寸和）；`Where`/`Equal`/`CumSum`/`RandomNormalLike`/`ConstantOfShape`/`BatchNormalization` 仍是宿主节点；每派发一屏障未改 |
+| D 同图 CPU/GPU 并行 | 不启用 | 已实测并回退：按输出通道 70/30 切一次 1-D Conv，T=34/170/340 从 65.1/181.0/335.4 ms 变为 89.3/296.1/561.2 ms（数值一致但全为负收益）；见 `docs/spec.md` 的未启用条款 |
 
 ### 模块与内部数据
 
 | 路径 | 内容 |
 |---|---|
-| `irvc-pipeline/src/hop/` | `HopPipeline`、`HopResult`、front/generator 两线程调度与队列 |
-| `irvc-cli/src/bench/` | `--scenario realtime` 增加流水线口径（`pipe_hop_ms`/`pipe_rtf`/`pipe_gate`） |
-| `irvc-cpu/src/gemm/product.rs` `conv/conv1d.rs` `conv/conv2d.rs` `par/` | 权重分块、行×列并行切分 |
-| `irvc-vulkan/src/vk/mod.rs` `batch/*.rs` `ops_*.rs` | `MAX_SETS`、描述符池、屏障策略、新设备算子 |
-| `irvc-graph/src/graph_run.rs` `device/ops.rs` | 双后端放置与数据并行切分 |
-
-### 批次
-
-| 批次 | 内容 | 红测试落点 |
-|---|---|---|
-| P1=A | 跨 hop 流水线 + bench realtime 流水线口径 | `hop_pipeline` 测试：串行 vs 流水线输出 bitwise 相同；流水线 hop 墙钟 < front+generator；front 串行顺序不可跳 |
-| P2=B | CPU 权重流式内核 | `gemm_parity` / `conv_parity`（新形状：m=1..8 小批量、K 分块边界）、`elem_bench`；bench contentvec/rmvpe 耗时 |
-| P3=C | Vulkan 批次/屏障/宿主边界 | `residency` 计数断言（batches ≤ 3、host 边界数）；`dataops` 逐位 parity；generator B1 |
-| P4=D | 同图 CPU/GPU 并行 | `graph_dual_backend` 测试：单设备 vs 双设备输出在 B1 内；放置决策单测 |
+| `irvc-pipeline/src/pipeline/hop.rs` | `HopPipeline`、`HopResult`、front/generator 调度与有界队列 |
+| `irvc-cli/src/bench.rs` `bench/args.rs` | `--params`、`stage_budget`/`pipeline_budget`、`pipeline` 行 |
+| `irvc-cpu/src/gemm/product.rs` `conv/conv2d.rs` `conv/deconv2d*.rs` | 列带并行切分、相位分解反卷积 |
+| `irvc-vulkan/src/vk/mod.rs` | `MAX_SETS` 1024 |
+| `irvc-graph/src/device_data/{mod,split}.rs` | 设备 `Split` 计划与执行 |
 
 ### 条款与红测试落点
 
 | 规格条款 | 测试 |
 |---|---|
-| 跨 hop 流水线 bitwise 一致 | `irvc-pipeline/tests/hop_pipeline.rs`（cpu 后端） |
-| 流水线 hop 墙钟 < 串行 | 同一测试 + `bench --scenario realtime` 输出 |
-| CPU 权重流式内核 parity | `irvc-cpu/tests/{gemm,conv,conv2d}_parity.rs` 新形状 |
-| Vulkan 批次 ≤ 3 / 宿主边界减少 | `irvc-vulkan/tests/residency*.rs` |
-| 同图双设备并行 B1 | `irvc-graph/tests/dual_backend.rs` + pipeline golden |
+| 跨 hop 流水线 bitwise 一致 + 重叠 | `irvc-pipeline/tests/hop_pipeline.rs`（ignored，需模型） |
+| 阶段错误传播 | 同上（`HopPipeline::run` 返回 `Err`，不产出部分结果） |
+| 2D ConvTranspose parity | `irvc-cpu/tests/conv_transpose2d_parity.rs` |
+| 列带并行切分覆盖 | `irvc-cpu/tests/gemm_parity.rs` / `conv2d_parity.rs` |
+| 设备 `Split` 驻留与 parity | `irvc-vulkan/tests/dataops_graph*.rs`、`residency*.rs` |
 | 性能门禁 | `bench --scenario realtime` 输出 |
 
 ### 不改动的实现

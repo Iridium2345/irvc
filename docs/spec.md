@@ -35,9 +35,9 @@
 ### 性能工程（2026-12-18 提案，四线全做）
 
 - **跨 hop 流水线**：流式 hop 管线（`HopPipeline::run`）对一串 hop 窗口重叠调度——hop k 的 generator 与 hop k+1 的 front（ContentVec + RMVPE + index + protect）并行执行；输出与逐 hop 串行执行结果 bitwise 相同（cpu 后端）。hop 窗口直接作为前端输入（不施加离线 3 s 反射填充）；离线 `convert` 保持单窗整段语义不变。任一阶段失败时整次 `run` 返回该错误，不吞掉、不产出部分结果。
-- **CPU 前端权重流式内核**：matmul/gemm/conv 对权重流式读取一次、并行切分覆盖可用线程；与旧实现的值差在 parity 容差内（浮点舍入）；同后端两次运行 bitwise 相同仍成立。
-- **Vulkan 批次与宿主边界**：设备批容量不再受 64 个描述符集截断；剩余宿主边界节点（BatchNormalization、Where/Split/Equal/CumSum/RandomNormalLike、ConstantOfShape 等）在设备执行或在图加载期预计算；设备路径输出与宿主路径在 B1 阈值内一致。
-- **同图 CPU/GPU 并行**：`hybrid` 下 generator 的大算子在 CPU 与 GPU 之间按输出块数据并行执行；结果在 B1 阈值内一致；无静默回退。
+- **CPU 前端内核并行切分**：matmul/gemm 在行任务数不足以填满线程时按列带并行切分（每个列块一次流式读取、跨行块复用）；2D Conv 复用共享稠密乘积；2D ConvTranspose 按输出相位分解走稠密乘积；与旧实现的值差在 parity 容差内（浮点舍入）；同后端两次运行 bitwise 相同仍成立。1D conv 未改。
+- **Vulkan 批次与宿主边界**：设备批容量从 64 个描述符集提到 1024（描述符池同扩）；`Split` 在设备执行（逐输出切片，尺寸取 sizes 输入 / `split` 属性 / 均分，与宿主结果逐位相同）；其他宿主算子（`BatchNormalization`、`Where`、`Equal`、`CumSum`、`RandomNormalLike`、`ConstantOfShape` 等）保持宿主执行；设备路径输出与宿主路径在 B1 阈值内一致。
+- **同图 CPU/GPU 并行（未启用）**：同一张图内把大算子在 CPU 与 GPU 之间按输出块切分的原型实测为负收益（generator T=34：纯 GPU 65 ms → 切分后 89 ms；T=170：181 → 296 ms；T=340：335 → 561 ms；数值一致 mad=0.000000）。逐节点切分需要的设备-主机往返与批次同步开销超过并行收益，因此该路径不进入链路，不做；重新评估需要先有免同步的共享内存或算子级融合路径。
 
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `params.json`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
@@ -63,12 +63,12 @@ irvc-v2 convert --input <wav> --output <wav>
 成功时输出一行：`ok: rtf=<f> total_ms=<ms> backend=<name> output=<path>`。
 
 ```
-irvc-v2 bench --model-dir <dir> --share-dir <dir>
-    [--backend cpu|vulkan|hybrid]
+irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--params <json>]
+    [--backend cpu|vulkan|hybrid|auto]
     [--scenario realtime]
     [--window-samples <n>] [--frames <T>] [--rmvpe-frames <n>] [--reps <n>]
 ```
-输出每个阶段与每个后端的耗时与 GFLOP/s；`--scenario realtime` 额外输出 hop 墙钟（`hop_ms`/`front_ms`/`generator_ms`/`rtf`/`gate=pass|over-budget`）与跨 hop 流水线墙钟（`pipe_hop_ms`/`pipe_rtf`/`pipe_gate`）。
+输出每个阶段与后端的耗时与 GFLOP/s；`--scenario realtime` 额外输出阶段级 hop 墙钟（`hop_ms`/`front_ms`/`generator_ms`/`rtf`/`gate=pass|over-budget`）与跨 hop 流水线口径（`pipe_hop_ms`/`pipe_rtf`/`pipe_gate`）。流水线口径需要加载完整管线（`--params`，默认 `fixtures/golden/params.json`，可被环境变量 `IRVC_V2_PARAMS` 覆盖），因此需要模型、fixtures 与索引可用。两种口径的定义：阶段级 = `max(contentvec, rmvpe) + generator`（各阶段取 `reps` 次最优）；流水线 = 稳定期相邻 hop 完成间隔的均值。
 
 ### 库接口（概念；具体签名在设计定）
 - `Backend`：后端能力枚举（CPU / Vulkan）与构造入口；
@@ -81,7 +81,7 @@ irvc-v2 bench --model-dir <dir> --share-dir <dir>
 - 后端之间在同一阶段输出在 B1 阈值内一致。
 - 错误只沿返回值传播，不吞掉、不静默默认值。
 - 计算内核读取现有 `.onnx` 的 initializer 权重，不依赖任何通用 ONNX 运行时。
-- CPU 与 GPU 后端可并行执行互不阻塞（同步由管线负责，不靠全局串行）。
+- CPU 与 GPU 后端可并行执行互不阻塞（同步由管线负责，不靠全局串行）；同一 `VulkanBackend` 上下文内部由互斥锁串行化（阶段并发需要不同后端实例）。
 
 ## 不做（v1）
 - 不做实时麦克风/扬声器链路（里程碑 2）。

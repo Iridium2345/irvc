@@ -12,22 +12,27 @@ use crate::exec::ExecCtx;
 use crate::host_ops;
 
 fn split_sizes(ctx: &ExecCtx<'_>, sizes_in: Option<Vec<i64>>, dim: usize) -> Option<Vec<usize>> {
-    match sizes_in {
-        Some(v) => {
-            let sz: Vec<usize> = v
-                .iter()
-                .map(|&x| usize::try_from(x).ok())
-                .collect::<Option<_>>()?;
-            (sz.iter().sum::<usize>() == dim).then_some(sz)
-        }
+    let sizes = match sizes_in {
+        Some(v) => Some(v),
+        None => ctx.attrs.ints("split"),
+    };
+    let n = ctx.n_outputs;
+    let sz: Vec<usize> = match sizes {
+        Some(v) => v
+            .iter()
+            .map(|&x| usize::try_from(x).ok())
+            .collect::<Option<_>>()?,
         None => {
-            let n = ctx.n_outputs;
             if n == 0 || !dim.is_multiple_of(n) {
                 return None;
             }
-            Some(vec![dim / n; n])
+            vec![dim / n; n]
         }
+    };
+    if sz.len() != n || sz.iter().sum::<usize>() != dim {
+        return None;
     }
+    Some(sz)
 }
 
 fn slice_spec(shape: &[usize], ax: usize, start: i64, size: usize) -> Option<SliceSpec> {

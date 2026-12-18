@@ -35,6 +35,17 @@ fn fill_bias(y: &mut [f32], bs: Option<&[f32]>, n: usize, cout: usize, n_pos: us
     }
 }
 
+fn check_attrs(a: &ConvTransposeAttr) -> Result<()> {
+    let (sh, sw) = (a.strides[0], a.strides[1]);
+    let (dh, dw) = (a.dilations[0], a.dilations[1]);
+    if sh == 0 || sw == 0 || dh == 0 || dw == 0 {
+        return Err(Error::shape(
+            "conv_transpose2d stride and dilation must be >= 1",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn conv_transpose2d(
     x: &Tensor,
     w: &Tensor,
@@ -52,6 +63,7 @@ pub(super) fn conv_transpose2d(
             "deconv2d channel mismatch: cin={cin} w_cin={w_cin} group={group}"
         )));
     }
+    check_attrs(a)?;
     let (out_h, out_w) = out_dims(h, wd, kh, kw, a);
     let bs = bias_vec(b, cout)?;
     let mut y = vec![0.0f32; n * cout * out_h * out_w];

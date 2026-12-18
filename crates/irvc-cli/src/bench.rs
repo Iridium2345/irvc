@@ -115,11 +115,24 @@ fn bench_pipeline(
     Ok(total / (res.done_ms.len() - 1) as f64)
 }
 
-fn report_pipeline(sc: Scenario, backend: &str, hop_ms: f64) {
-    let budget_ms = match backend {
+/// Stage-level hop budget (ms) per backend; the numbers match `docs/spec.md`.
+pub(super) fn stage_budget(backend: &str) -> f64 {
+    match backend {
+        "cpu" => 200.0,
+        _ => 90.0,
+    }
+}
+
+/// Cross-hop pipeline hop budget (ms) per backend; matches `docs/spec.md`.
+pub(super) fn pipeline_budget(backend: &str) -> f64 {
+    match backend {
         "cpu" => 180.0,
         _ => 50.0,
-    };
+    }
+}
+
+fn report_pipeline(sc: Scenario, backend: &str, hop_ms: f64) {
+    let budget_ms = pipeline_budget(backend);
     let rtf = hop_ms / sc.hop_ms;
     let verdict = if hop_ms <= budget_ms {
         "pass"
@@ -162,10 +175,7 @@ fn stage_backends<'a>(
 fn report_scenario(sc: Scenario, backend: &str, cv_ms: f64, f0_ms: f64, gen_ms: f64) {
     let front = cv_ms.max(f0_ms);
     let hop_ms = front + gen_ms;
-    let budget_ms = match backend {
-        "cpu" => sc.hop_ms,
-        _ => sc.hop_ms / 2.0,
-    };
+    let budget_ms = stage_budget(backend);
     let rtf = hop_ms / sc.hop_ms;
     let verdict = if hop_ms <= budget_ms {
         "pass"
