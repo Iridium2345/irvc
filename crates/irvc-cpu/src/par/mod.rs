@@ -27,6 +27,12 @@ pub fn task_rows(rows: usize, mr: usize) -> usize {
 }
 
 /// Split `out` into rows of `row` elements and run `f(row_index, row_slice)` in parallel.
+///
+/// The work is split into several chunks per worker rather than exactly one:
+/// the pool hands chunks out from a shared queue, so faster cores take more of
+/// them, while a fixed one-chunk-per-thread split would let the slowest core
+/// decide the completion time. This part has 4 high-clock cores and 8 at about
+/// half their capability.
 pub fn par_rows<F>(out: &mut [f32], row: usize, f: F)
 where
     F: Fn(usize, &mut [f32]) + Sync + Send,
@@ -42,9 +48,14 @@ where
         }
         return;
     }
-    let rows_per = total.div_ceil(nt);
+    let want = (nt * OVERCOMMIT).min(total);
+    let rows_per = total.div_ceil(want);
     pool::run_parts(out, rows_per * row, row, rows_per, &f);
 }
+
+/// Chunks per worker [`par_rows`] aims for, so the shared queue can rebalance
+/// work across cores of different capability.
+pub const OVERCOMMIT: usize = 3;
 
 /// Smallest partition worth a worker-pool submission: below this the ~45 us
 /// dispatch latency exceeds the single-thread SIMD work.
@@ -63,6 +74,7 @@ where
         f(0, out);
         return;
     }
-    let chunk = out.len().div_ceil(nt);
+    let want = (nt * OVERCOMMIT).min(out.len());
+    let chunk = out.len().div_ceil(want);
     pool::run_parts(out, chunk, chunk, chunk, &f);
 }

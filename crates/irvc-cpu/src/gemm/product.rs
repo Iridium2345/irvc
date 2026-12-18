@@ -73,9 +73,12 @@ fn tile_rows(p: &Product<'_>, out: &mut [f32], r_base: usize, rows: usize) -> bo
 fn col_band(p: &Product<'_>, threads: usize) -> (usize, usize) {
     let nr = tier().nr;
     let blocks = p.n.div_ceil(nr);
-    let bands = threads.min(blocks).max(1);
-    let per = blocks.div_ceil(bands);
-    (bands, per * nr)
+    // Several bands per thread: the pool hands them out from a shared queue, so
+    // the faster cores take more of them (this part has 4 high-clock cores and
+    // 8 at about half their capability).
+    let want = (threads * crate::par::OVERCOMMIT).min(blocks).max(1);
+    let per = blocks.div_ceil(want);
+    (blocks.div_ceil(per), per * nr)
 }
 
 /// Compute `cols` output columns starting at `c0` for every row into `out`
