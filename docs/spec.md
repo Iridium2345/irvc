@@ -1,6 +1,6 @@
 # 规格：Iridium-RVC-v2 离线变声管线与计算后端抽象
 
-> 状态：已确认（2026-12-18）。
+> 状态：已确认（2026-12-18）；2026-12-19 新增「完整离线推理管线」一节，其条款覆盖旧版与之冲突的句子（高通、参数来源、接口与不做）。
 
 ## 行为
 
@@ -9,6 +9,7 @@
 - 管线按以下顺序执行，与参考实现（`scripts/export_wav_golden.py` 记录的 `tts-with-rvc-onnx` 链路）行为一致：
   1. 输入重采样到目标采样率；
   2. 反射填充（3 s）；
+  2a. DC 阻断：对送 ContentVec 与 RMVPE 的 16 kHz 音频做 5 阶 48 Hz Butterworth 高通（`sosfiltfilt` 语义，默认开，`highpass=false` 可关）；
   3. ContentVec（16 kHz）：重采样到 16 kHz → 16 kHz 反射填充 → 编码器 → 时间轴 ×2 上采样得到 `feats[T, 768]`；
   4. RMVPE：40 kHz 反射填充窗口 → STFT log-mel（`mel_basis_htk`）→ 模型 → salience 解码 → 中值滤波（`filter_radius`）得到 `pitchf`；按 `pitch` 半音偏移并量化得到 `pitch`（1..255）；
   5. 索引混合：`index_rate > 0` 且模型带索引时，用 Faiss 索引检索最近邻并按 `1/(d²+1e-8)` 加权，按 `feats = (1-rate)·feats + rate·blended` 混合 `feats`；
@@ -18,7 +19,7 @@
   9. 去掉 3 s 填充、按输入长度裁剪；
   10. RMS 混合（`rms_mix_rate`）与峰值归一化（`/ (max/0.99)` 若 `>1`）。
 - `rnd` 噪声由种子生成（`rnd_seed`）；给定夹具 `rnd.npy` 内容一致时结果与参考一致。
-- 参数来源：`fixtures/golden/params.json` 或 CLI 参数覆盖；模型元数据来自 `output_model/onnx/linxi/model.toml`。
+- 参数来源：TOML 配置文件（`--config <toml>`，默认 `irvc-v2.toml`）或 CLI 参数覆盖；**不再读 JSON**。模型元数据来自 `output_model/onnx/linxi/model.toml`。
 
 ### 计算后端抽象
 - 定义统一的后端接口，提供至少两个实现：
@@ -39,8 +40,17 @@
 - **Vulkan 批次与宿主边界**：设备批容量从 64 个描述符集提到 1024（描述符池同扩）；每批最多录制 64 次派发即提交（`BATCH_DISPATCHES`），保证单次队列提交的运行时间远低于驱动看门狗（实测单批超过 ~2 s 触发 radv context lost）；GRU 递推按 GPU 工作量预算切块（每步权重元素 `3*hidden*(input+hidden)`，预算 `GRU_DISPATCH_WORK`=64M；RMVPE seq=2272 时 136 步/块、17 块，单块约 72 ms），每个块单独提交并等待（含 GRU 的批次只有该块），因此不受 64 次派发上限约束；普通算子的单派发 GPU 时间由网格决定（长输入实测最重 190 ms，64 次派发整批 ≤0.94 s）；`--backend vulkan` 下 ContentVec 与 RMVPE 两个前端阶段顺序执行（不并发占用同一设备的两个队列），其余后端组合的前端并行不变；批内每个派发只在它与尚未加栅栏的先前派发共享缓冲区（读被写、写被读、写被写）时插入一次 shader-write 屏障，结果与逐派发全屏障一致；`Split` 在设备执行（逐输出切片，尺寸取 sizes 输入 / `split` 属性 / 均分，与宿主结果逐位相同）；`BatchNormalization`、`Equal`/`Less`/`Greater`、`Where`、`CumSum` 在 F32、rank ≤ 6、元素数 > 0 时在设备执行（`Where` 的 cond 须为设备张量，设备掩码为 F32 0/1；`CumSum` 轴向规则与宿主共用 `norm_axis`），`ReduceMean`/`ReduceSum` 要求设备输入，`RandomNormalLike` 只读输入形状不下载；其余宿主算子（`ConstantOfShape`、`ScatterND`、`Range`、`Cast`（非 F32）、`Expand` 等）保持宿主执行；设备路径输出与宿主路径在 B1 阈值内一致。单次运行（warm）跨越 CPU/GPU 边界的搬运计数：contentvec uploads 2 / downloads 2，rmvpe 1 / 1，generator 9 / 1。
 - **同图 CPU/GPU 并行（未启用）**：同一张图内把大算子在 CPU 与 GPU 之间按输出块切分的原型实测为负收益（generator T=34：纯 GPU 65 ms → 切分后 89 ms；T=170：181 → 296 ms；T=340：335 → 561 ms；数值一致 mad=0.000000）。逐节点切分需要的设备-主机往返与批次同步开销超过并行收益，因此该路径不进入链路，不做；重新评估需要先有免同步的共享内存或算子级融合路径。
 
+### 完整离线推理管线（2026-12-19 提案，已拍板）
+
+- **DC 阻断**：16 kHz 域对送 ContentVec 与 RMVPE 的音频施加 5 阶 48 Hz Butterworth 高通（Applio `signal.filtfilt(butter(5, 48, 'high', fs=16000))` 的 `sosfiltfilt` 语义），默认开；`highpass = false` 关闭。与 `fixtures/golden/highpass_filtfilt_16k.npy` 的 parity 测试确定实现一致。
+- **golden 重新导出**：参考链（`scripts/export_wav_golden.py`、`export_stage_golden.py`）同步加入高通后重新导出 golden 夹具；质量门禁按新夹具重新测量与登记。`highpass=false` 时的输出与旧夹具仍应等价。
+- **配置完全改为 TOML**：`--config <toml>`（默认 `irvc-v2.toml`）是唯一配置文件，不再读取 JSON；CLI 参数仍可覆盖配置。配置只描述推理，不含训练字段。
+- **补齐 Applio 参数，全部接入（每项独立可关）**：`highpass`（默认开）、`f0_autotune` / `f0_autotune_strength`（把 F0 吸附到最近音名，按强度线性混合）、`proposed_pitch` / `proposed_pitch_threshold`（低于阈值的帧按阈值上移）、`clean_audio` / `clean_strength`（降噪）、`post_process`（效果链：reverb / limiter / compressor / gain / delay 等最常用几项）、`resample_sr`（输出重采样到指定采样率，>0 且 ≥16000 时生效）、`export_format`（WAV/MP3/FLAC 转码）、`sid`（多说话人 id；单人模型接受但无影响）。除 `highpass` 外默认全部关，不打开时输出与参考一致。
+- **范围**：本轮只做离线管线的补全与可调；**实时（里程碑 2）留到下一轮**。`split_audio`（按静音切分）不做。
+- **质量不变量**：开启任何参数后，同一输入、同一种子在同一后端上仍 bitwise 确定；同一阶段在后端间仍 B1 阈值内一致；所有参数非法值显式报错（范围/类型），不静默回退。
+
 ### 性能与质量
-- 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `params.json`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
+- 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `irvc-v2.toml`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
 - 阶段一致性：`feats_raw`、`feats`、`out_pre_rms` 相对 golden 满足 B1 阈值（`max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`r ≥ 0.98`）；`pitchf` 以 Hz 为单位相对误差 ≤ 0.1%；`pitch` 整数帧不允许不一致。
 - 性能门禁（实时口径：0.33 s 窗 / 每 hop；`bench --scenario realtime` 输出各阶段耗时、hop 墙钟与流水线 hop 墙钟；同机 12 核 taskset）：
   - 窗口形状：ContentVec 5280 样本（16 kHz）、RMVPE T=64、Generator T=34；
@@ -54,7 +64,7 @@
 irvc-v2 convert --input <wav> --output <wav>
     [--model-dir <dir>]        # 默认 ../output_model/onnx/linxi
     [--share-dir <dir>]        # 默认 ../deploy/onnx-e2e
-    [--params <json>]          # 默认 fixtures/golden/params.json
+    [--config <toml>]          # 默认 irvc-v2.toml
     [--backend cpu|vulkan|hybrid|auto]   # 默认 auto
     [--index-rate <f32>] [--protect <f32>] [--pitch <i32>]
     [--rms-mix-rate <f32>] [--filter-radius <u32>]
@@ -63,12 +73,34 @@ irvc-v2 convert --input <wav> --output <wav>
 成功时输出一行：`ok: rtf=<f> total_ms=<ms> backend=<name> output=<path>`。
 
 ```
-irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--params <json>]
+irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
     [--backend cpu|vulkan|hybrid|auto]
     [--scenario realtime]
     [--window-samples <n>] [--frames <T>] [--rmvpe-frames <n>] [--reps <n>]
 ```
-输出每个阶段与后端的耗时与 GFLOP/s；`--scenario realtime` 额外输出阶段级 hop 墙钟（`hop_ms`/`front_ms`/`generator_ms`/`rtf`/`gate=pass|over-budget`）与跨 hop 流水线口径（`pipe_hop_ms`/`pipe_rtf`/`pipe_gate`）。流水线口径需要加载完整管线（`--params`，默认 `fixtures/golden/params.json`，可被环境变量 `IRVC_V2_PARAMS` 覆盖），因此需要模型、fixtures 与索引可用。两种口径的定义：阶段级 = `max(contentvec, rmvpe) + generator`（各阶段取 `reps` 次最优）；流水线 = 稳定期相邻 hop 完成间隔的均值。
+输出每个阶段与后端的耗时与 GFLOP/s；`--scenario realtime` 额外输出阶段级 hop 墙钟（`hop_ms`/`front_ms`/`generator_ms`/`rtf`/`gate=pass|over-budget`）与跨 hop 流水线口径（`pipe_hop_ms`/`pipe_rtf`/`pipe_gate`）。流水线口径需要加载完整管线（`--config`，默认 `irvc-v2.toml`，可被环境变量 `IRVC_V2_CONFIG` 覆盖），因此需要模型、fixtures 与索引可用。两种口径的定义：阶段级 = `max(contentvec, rmvpe) + generator`（各阶段取 `reps` 次最优）；流水线 = 稳定期相邻 hop 完成间隔的均值。
+
+### 配置（`irvc-v2.toml`）
+
+- 唯一配置文件，默认路径 `irvc-v2.toml`（`--config` 或 `IRVC_V2_CONFIG` 可改）。旧 JSON 配置不再读取。
+- 字段（未给出的取默认值）：
+  - `pitch = 0`（半音，整数）
+  - `f0_method = "rmvpe"`（仅支持 rmvpe，其余显式报错）
+  - `sample_rate = 40000`（模型输出采样率，与 `model.toml` 一致）
+  - `index_rate = 0.75`（[0,1]）
+  - `protect = 0.33`（[0,1]）
+  - `rms_mix_rate = 0.25`（[0,1]）
+  - `filter_radius = 3`（≥3 时须为奇数）
+  - `rnd_seed = 42`
+  - `highpass = true`（DC 阻断开关，默认开）
+  - `f0_autotune = false`、`f0_autotune_strength = 1.0`（[0,1]）
+  - `proposed_pitch = false`、`proposed_pitch_threshold = 155.0`（Hz）
+  - `clean_audio = false`、`clean_strength = 0.5`（[0,1]）
+  - `post_process = false`（效果链开关；子项见设计）
+  - `resample_sr = 0`（0 沿用 `sample_rate`；>0 且 ≥16000 时重采样输出）
+  - `export_format = "WAV"`（WAV/MP3/FLAC）
+  - `sid = 0`（多说话人 id；单人模型接受但无影响）
+- 非法值（越界、错类型、未知键）显式报错，不静默回退。
 
 ### 库接口（概念；具体签名在设计定）
 - `Backend`：后端能力枚举（CPU / Vulkan）与构造入口；
@@ -85,6 +117,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--params <json>]
 
 ## 不做（v1）
 - 不做实时麦克风/扬声器链路（里程碑 2）。
+- 不做 `split_audio` 静音切分。
 - 不做 UI、HTTP/WebSocket 服务、分布式客户端/服务端。
 - 不做通用 ONNX 模型支持（只支持 RVC v2 固定架构 + 现有导出权重）。
 - 不做量化（FP32 首版）、不训练模型、不做 NPU。
