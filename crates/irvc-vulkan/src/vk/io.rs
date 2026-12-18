@@ -3,7 +3,8 @@
 use irvc_backend::DevTensor;
 use irvc_core::{Error, Result, Tensor};
 
-use super::VkCtx;
+use super::shared::SharedStats;
+use super::{Buf, VkCtx};
 
 impl VkCtx {
     pub fn upload(&mut self, t: &Tensor) -> Result<DevTensor> {
@@ -12,7 +13,7 @@ impl VkCtx {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, buf.mapped, data.len() * 4);
         }
-        self.stats.uploads += 1;
+        SharedStats::bump(&self.dev.stats.uploads);
         Ok(self.handle(id, t.shape.clone()))
     }
 
@@ -27,7 +28,7 @@ impl VkCtx {
         unsafe {
             std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, buf.mapped, words.len() * 4);
         }
-        self.stats.uploads += 1;
+        SharedStats::bump(&self.dev.stats.uploads);
         Ok(self.handle(id, vec![words.len()]))
     }
 
@@ -40,7 +41,7 @@ impl VkCtx {
         unsafe {
             std::ptr::copy_nonoverlapping(s.buf.mapped as *const f32, v.as_mut_ptr(), s.elems);
         }
-        self.stats.downloads += 1;
+        SharedStats::bump(&self.dev.stats.downloads);
         Tensor::new_f32(t.shape.clone(), v)
     }
 
@@ -54,39 +55,41 @@ impl VkCtx {
                 t.id, s.elems
             )));
         }
-        let slot = self.slots.get_mut(&t.id).expect("slot checked");
-        slot.refs += 1;
+        self.dev.slots.add_ref(t.id)?;
         Ok(self.handle(t.id, shape))
+    }
+
+    /// Return a released buffer to this context's pool, or to its pending list
+    /// while its batch is open so the submission still using it is not
+    /// overwritten.
+    fn recycle(&mut self, buf: Buf) {
+        if self.batch_open {
+            self.pending_free.push(buf);
+        } else {
+            self.free_bufs.push(buf);
+        }
     }
 
     /// Remove a slot unconditionally (rollback of a partially created launch).
     pub(crate) fn drop_slot(&mut self, id: u64) {
-        if let Some(slot) = self.slots.remove(&id) {
-            if self.batch_open {
-                self.pending_free.push(slot.buf);
-            } else {
-                self.free_bufs.push(slot.buf);
-            }
+        if let Ok(Some(slot)) = self.dev.slots.remove(id) {
+            self.recycle(slot.buf);
         }
     }
 
     /// Drop one owning reference; the buffer returns to the pool at zero.
+    ///
+    /// Precondition: the caller releases a handle only after every batch that
+    /// may reference its buffer is this context's own open batch. The graph
+    /// executor creates and releases handles inside one run on one thread, and
+    /// cached weights are released under the graph's run lock, so no other
+    /// context has the buffer in flight.
     pub fn release(&mut self, t: DevTensor) {
-        if t.owner != self.owner {
+        if t.owner != self.dev.owner {
             return;
         }
-        let Some(slot) = self.slots.get_mut(&t.id) else {
-            return;
-        };
-        if slot.refs > 1 {
-            slot.refs -= 1;
-            return;
-        }
-        let slot = self.slots.remove(&t.id).expect("slot present");
-        if self.batch_open {
-            self.pending_free.push(slot.buf);
-        } else {
-            self.free_bufs.push(slot.buf);
+        if let Ok(Some(slot)) = self.dev.slots.release_ref(t.id) {
+            self.recycle(slot.buf);
         }
     }
 }

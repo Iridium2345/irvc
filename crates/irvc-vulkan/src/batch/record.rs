@@ -5,7 +5,7 @@ use ash::vk;
 use irvc_core::Result;
 
 use super::Dispatch;
-use crate::vk::{MAX_SETS, PUSH_WORDS, VkCtx};
+use crate::vk::{MAX_SETS, PUSH_WORDS, SharedStats, VkCtx};
 
 impl VkCtx {
     pub(super) fn record(&mut self, d: &Dispatch<'_>, out_bufs: &[vk::Buffer]) -> Result<()> {
@@ -17,7 +17,7 @@ impl VkCtx {
         let set = self.write_descriptors(d, out_bufs)?;
         self.bind_and_dispatch(pipeline, set, d);
         self.batch_dispatches += 1;
-        self.stats.dispatches += 1;
+        SharedStats::bump(&self.dev.stats.dispatches);
         Ok(())
     }
 
@@ -27,7 +27,7 @@ impl VkCtx {
         d: &Dispatch<'_>,
         out_bufs: &[vk::Buffer],
     ) -> Result<vk::DescriptorSet> {
-        let mut handles = [self.dummy.buffer; 6];
+        let mut handles = [self.dev.dummy.buffer; 6];
         handles[0] = out_bufs[0];
         if let Some(o) = out_bufs.get(1) {
             handles[1] = *o;
@@ -56,7 +56,7 @@ impl VkCtx {
                     .buffer_info(std::slice::from_ref(&infos[i as usize]))
             })
             .collect();
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        unsafe { self.dev.device.update_descriptor_sets(&writes, &[]) };
         Ok(set)
     }
 
@@ -77,7 +77,7 @@ impl VkCtx {
                 let mb = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-                self.device.cmd_pipeline_barrier(
+                self.dev.device.cmd_pipeline_barrier(
                     self.cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -86,26 +86,28 @@ impl VkCtx {
                     &[],
                     &[],
                 );
-                self.stats.barriers += 1;
+                SharedStats::bump(&self.dev.stats.barriers);
             }
-            self.device
+            self.dev
+                .device
                 .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.device.cmd_bind_descriptor_sets(
+            self.dev.device.cmd_bind_descriptor_sets(
                 self.cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipe_layout,
+                self.dev.pipe_layout,
                 0,
                 &[set],
                 &[],
             );
-            self.device.cmd_push_constants(
+            self.dev.device.cmd_push_constants(
                 self.cmd,
-                self.pipe_layout,
+                self.dev.pipe_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 bytes,
             );
-            self.device
+            self.dev
+                .device
                 .cmd_dispatch(self.cmd, d.groups[0], d.groups[1], d.groups[2]);
         }
     }

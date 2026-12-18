@@ -11,29 +11,29 @@ use crate::{VulkanBackend, ops_conv, ops_data, ops_join, ops_math, ops_net};
 
 impl DeviceExec for VulkanBackend {
     fn device_id(&self) -> u64 {
-        self.lock().map(|c| c.owner).unwrap_or(0)
+        self.owner()
     }
 
     fn upload(&self, t: &Tensor) -> Result<DevTensor> {
-        self.lock()?.upload(t)
+        self.exec()?.upload(t)
     }
 
     fn download(&self, t: &DevTensor) -> Result<Tensor> {
-        self.lock()?.download(t)
+        self.exec()?.download(t)
     }
 
     fn view(&self, t: &DevTensor, shape: Vec<usize>) -> Result<DevTensor> {
-        self.lock()?.view(t, shape)
+        self.exec()?.view(t, shape)
     }
 
     fn release(&self, t: DevTensor) {
-        if let Ok(mut ctx) = self.lock() {
+        if let Ok(mut ctx) = self.exec() {
             ctx.release(t);
         }
     }
 
     fn flush(&self) -> Result<()> {
-        self.lock()?.flush()
+        self.exec()?.flush()
     }
 
     fn conv(

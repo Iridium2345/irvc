@@ -16,7 +16,7 @@ impl VkCtx {
                 d.params.len()
             )));
         }
-        for (i, (g, limit)) in d.groups.iter().zip(self.max_groups.iter()).enumerate() {
+        for (i, (g, limit)) in d.groups.iter().zip(self.dev.max_groups.iter()).enumerate() {
             if *g == 0 || g > limit {
                 return Err(Error::backend(format!(
                     "dispatch group count {} on dim {i} invalid (limit {limit})",
@@ -26,10 +26,10 @@ impl VkCtx {
         }
         let wg = d.shader.workgroup_size();
         let invocations = u64::from(wg[0]) * u64::from(wg[1]) * u64::from(wg[2]);
-        if invocations > u64::from(self.max_invocations) {
+        if invocations > u64::from(self.dev.max_invocations) {
             return Err(Error::backend(format!(
                 "shader local size {invocations} exceeds device limit {}",
-                self.max_invocations
+                self.dev.max_invocations
             )));
         }
         Ok(())

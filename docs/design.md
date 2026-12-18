@@ -53,7 +53,7 @@ WAV (tgt_sr)
   - average_pool：`norm.rs` 的 `pool2x2` 快路径（kh=kw=sh=sw=2、pads 全 0，常数除数 4）与 `pool_general`（按 oh 预判有效输入行，分母只计有效元素）。
   - 2D ConvTranspose、LayerNorm、Softmax、元素级、resize：保持原直接实现。
 - Vulkan kernel：SPIR-V 由 `glslc` 在 `build.rs` 预编译嵌入（`include_bytes!`）；每个 shader 用 push constant（≤32 个 u32）传形状参数；conv / convtranspose / gemm 为共享内存分块隐式 GEMM（每工作组 64 通道 × 64 空间位置，16×16 线程，每线程 4×4 寄存器块，TK=16，共享缓存 65 步长填充）；pad/slice/transpose/copy/gather 是 1-D 数据搬运算符（pad/slice/transpose 限 rank ≤ 6，逐维形状、步长与偏移进 push constant；copy 负责 Concat 的逐输入块写入；gather 按 u32 词索引缓冲定位）；matmul 与 gemm 共用同一个批量 GEMM shader；其余 shader（逐元素/norm/池化/resize/gru）为 1-D 线程映射。
-- Vulkan 缓冲与同步：设备张量句柄带 owner/id/shape 与引用计数；缓冲来自最适配池（批量刷新后回收复用）；管线按 shader 缓存并共享一个 `vk::PipelineCache`；同一批内多派发录进一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（1024 个描述符集或批内溢出）时提交并等待栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。`Concat` 先分配输出槽再用 copy shader 逐输入写入同一缓冲（`launch_into`）；`Gather` 把归一化索引以 u32 词写入普通设备槽（每槽元素 4 字节，只由 gather shader 读取，随句柄释放）；`VkStats::uploads` 计入这些索引槽写入。
+- Vulkan 缓冲与同步：`vulkan` 后端按 compute 队列家族（取队列数最多者，上限 4）建立 `VkPool`：共享设备态 `Shared`（`ash::Device`/instance/entry、设备名与内存属性、设备限制、描述符布局、管线布局、`vk::PipelineCache`、每 shader 共享管线表、16 分片设备张量槽表 + 原子 id、dummy 缓冲、owner id、原子 `VkStats`）与每队列一个执行上下文 `VkCtx`（队列、命令池/命令缓冲、栅栏、描述符池、本地管线表、本地缓冲池、批次状态、`pending_free`）。调用线程首次使用时在 thread-local 里按轮转绑定一个上下文（按 owner id 区分不同后端），之后每次设备操作只锁该上下文。设备张量句柄带 owner/id/shape 与引用计数（槽表共享，句柄可由任一线程的上下文使用）；缓冲来自本上下文的最适配池（批量刷新后回收复用），释放的缓冲在其批次打开期间进 `pending_free`、栅栏等待后回到本地池；管线按上下文本地缓存，首次构建 shader 管线时在共享管线表的锁内构建（`vk::PipelineCache` 要求宿主访问互斥），命中路径不再取共享锁。同一批内多派发录进该上下文的命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传）与批满（1024 个描述符集或批内溢出）时提交并等待该上下文的栅栏。内存类型优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`（读回 16-20 GB/s）。`Concat` 先分配输出槽再用 copy shader 逐输入写入同一缓冲（`launch_into`）；`Gather` 把归一化索引以 u32 词写入普通设备槽（每槽元素 4 字节，只由 gather shader 读取，随句柄释放）；`VkStats::uploads` 计入这些索引槽写入。
 - 图内放置：后端实现 `DeviceExec` 时，图执行器把重计算算子与数据搬运算子的输入/输出留在设备上（图输入/每 run 临时上传一次、initializer 跨 run 缓存、图输出一次性下载），宿主算子边界按需显式搬运；`Identity`/`Shape`/`Cast`/`Reshape`/`Unsqueeze`/`Squeeze` 在设备张量上用视图句柄完成，不搬运数据。
 - 阶段并行：`hybrid` 下 ContentVec 与 RMVPE 用两线程并行（输入互不依赖），Generator 用 Vulkan 执行。
 
@@ -65,7 +65,7 @@ WAV (tgt_sr)
 | `irvc-onnx` | 最小 protobuf wire 解析 → `ModelProto/GraphProto/NodeProto/TensorProto/AttributeProto`；initializer 加载为 `Tensor`；不依赖外部 protobuf 库 |
 | `irvc-backend` | `Backend` trait（算子签名、`device_exec()` 默认 `None`）、`DeviceExec` trait（18 个设备算子）+ `DevTensor` 句柄 + `PadSpec`/`SliceSpec`、`DEVICE_MAX_RANK`、`BackendKind` |
 | `irvc-cpu` | `CpuBackend`：AVX-512/AVX2/标量 kernel + 线程池 |
-| `irvc-vulkan` | `VulkanBackend`：ash 绑定、SPIR-V shader（17 个）、设备张量槽表 + 引用计数、缓冲池、管线/描述符池缓存、批量命令缓冲、`VkStats`、`Backend` 宿主包装 + `DeviceExec` 设备路径 |
+| `irvc-vulkan` | `VulkanBackend`：ash 绑定、SPIR-V shader（17 个）、共享设备态（`vk/shared.rs`：设备、布局、管线缓存、每 shader 管线表、分片设备张量槽表 + 引用计数、原子 `VkStats`）、每队列执行上下文（`vk/context.rs` + `vk/mod.rs` 的 `VkCtx`/`VkPool`：队列、命令缓冲、栅栏、描述符池、本地管线表、本地缓冲池、批次状态）、线程轮转分配上下文、`Backend` 宿主包装 + `DeviceExec` 设备路径 |
 | `irvc-graph` | `Graph::from_onnx`、`Graph::run(feeds, backend)`；宿主算子实现；张量放置（`Host`/`Device`，`device/`：`value.rs` 值与来源解析、`ctx.rs` 设备上下文与权重/临时句柄缓存、`kernel.rs` 内核调度、`ops.rs` 放置规则与设备计划；`device_data.rs`：数据搬运算子的设备计划与执行，`host_ops/plan.rs`：宿主与设备共用的形状计划与校验）；`graph_run.rs` 运行循环/活性/输出收集与 `graph_host.rs` 宿主物化；`exec/` 按算子族分派（`meta`/`data`/`select`/`random`/`kernel`）；BN 折叠 |
 | `irvc-pipeline` | 音频（WAV 读写、重采样、反射填充、DC 阻断）、ContentVec/RMVPE/Generator 阶段封装、mel、F0 解码、中值滤波、Faiss IVFFlat 读取与检索、RMS/峰值后处理、参数与模型元数据读取 |
 | `irvc-cli` | `irvc-v2` 二进制：`convert`、`bench` |

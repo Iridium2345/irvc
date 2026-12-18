@@ -3,6 +3,10 @@
 //! Tensors are held in device memory through [`DeviceExec`] and keep their
 //! residency across graph nodes; the host-facing [`Backend`] methods upload
 //! their inputs and download the result for callers that use host tensors.
+//!
+//! The backend keeps one execution context per compute queue. Each calling
+//! thread is assigned a context round-robin on first use and locks only that
+//! context, so threads record and submit without serialising behind one lock.
 
 pub mod batch;
 pub mod ops_conv;
@@ -15,12 +19,14 @@ pub mod vk;
 mod device_exec;
 mod host_backend;
 
-use std::sync::Mutex;
+use std::cell::Cell;
+use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use irvc_backend::DevTensor;
 use irvc_core::{Error, Result, Tensor};
 
-use vk::{VkCtx, VkStats};
+use vk::{VkCtx, VkPool, VkStats};
 
 /// Compute shader identity (one pipeline per shader).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,36 +61,67 @@ impl Shader {
     }
 }
 
+thread_local! {
+    /// Context index of this thread per backend owner id; `usize::MAX` marks an
+    /// unassigned thread.
+    static THREAD_CTX: Cell<(u64, usize)> = const { Cell::new((0, usize::MAX)) };
+}
+
 /// Vulkan compute backend; creation fails explicitly when no device is usable.
 pub struct VulkanBackend {
-    ctx: Mutex<VkCtx>,
+    pool: VkPool,
+    next_ctx: AtomicUsize,
 }
 
 impl VulkanBackend {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            ctx: Mutex::new(VkCtx::new()?),
+            pool: VkPool::new()?,
+            next_ctx: AtomicUsize::new(0),
         })
     }
 
     pub fn device_name(&self) -> Result<String> {
-        let ctx = self.lock()?;
-        Ok(ctx.device_name.clone())
+        Ok(self.pool.shared.device_name.clone())
     }
 
-    /// Snapshot of upload/download/dispatch/pool counters.
+    /// Snapshot of upload/download/dispatch/pool counters over all contexts.
     pub fn stats(&self) -> Result<VkStats> {
-        Ok(self.lock()?.stats)
+        Ok(self.pool.shared.stats.snapshot())
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, VkCtx>> {
-        self.ctx
+    /// Device-wide tensor identity, shared by every execution context.
+    pub(crate) fn owner(&self) -> u64 {
+        self.pool.shared.owner
+    }
+
+    /// Lock the execution context assigned to the calling thread.
+    fn exec(&self) -> Result<MutexGuard<'_, VkCtx>> {
+        let idx = self.thread_ctx_index();
+        self.pool.execs[idx]
             .lock()
-            .map_err(|_| Error::backend("vulkan context mutex poisoned"))
+            .map_err(|_| Error::backend("vulkan execution context mutex poisoned"))
+    }
+
+    /// This thread's context index: assigned round-robin on first call and
+    /// reused afterwards, keyed by the backend owner so several backends in one
+    /// process never share an assignment.
+    fn thread_ctx_index(&self) -> usize {
+        let owner = self.pool.shared.owner;
+        let count = self.pool.execs.len();
+        THREAD_CTX.with(|cell| {
+            let (seen_owner, idx) = cell.get();
+            if seen_owner == owner && idx < count {
+                return idx;
+            }
+            let idx = self.next_ctx.fetch_add(1, Ordering::Relaxed) % count;
+            cell.set((owner, idx));
+            idx
+        })
     }
 
     fn with_ctx<R>(&self, f: impl FnOnce(&mut VkCtx) -> Result<R>) -> Result<R> {
-        let mut guard = self.lock()?;
+        let mut guard = self.exec()?;
         f(&mut guard)
     }
 
@@ -93,7 +130,7 @@ impl VulkanBackend {
     where
         F: FnOnce(&mut VkCtx, &[Option<DevTensor>]) -> Result<DevTensor>,
     {
-        let mut ctx = self.lock()?;
+        let mut ctx = self.exec()?;
         let mut devs: Vec<Option<DevTensor>> = Vec::with_capacity(ins.len());
         for t in ins {
             match t {

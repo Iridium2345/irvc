@@ -1,17 +1,29 @@
-//! Vulkan compute context: one device, one queue, device-resident tensor
-//! handles over a pooled buffer arena and batched compute dispatch.
+//! Vulkan compute device and execution contexts.
+//!
+//! [`Shared`] owns the device and every device-wide resource: the shared
+//! pipeline cache and the tensor slot table. Each [`VkCtx`] owns one compute
+//! queue plus its command buffer, fence, descriptor pool, local pipeline map
+//! and its own buffer pool, so threads record and submit independently.
+//! [`VkPool`] holds the shared state and one context per compute queue of the
+//! chosen family.
 
 mod buffers;
+mod context;
 mod init;
 mod io;
+mod shared;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
+
 use irvc_core::Error;
 
 use crate::Shader;
+
+pub(crate) use shared::{Shared, SharedStats};
 
 /// Device buffer plus its persistently mapped host pointer.
 #[derive(Debug, Clone, Copy)]
@@ -22,17 +34,9 @@ pub struct Buf {
     pub mapped: *mut u8,
 }
 
-/// One device-resident tensor buffer with its reference count.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Slot {
-    pub buf: Buf,
-    pub elems: usize,
-    pub refs: u32,
-}
-
-/// Observability counters for the residency/pooling behaviour. `uploads` counts
-/// every host-to-device slot write, including the `u32` index slots uploaded by
-/// `Gather`.
+/// Observability counters for the residency/pooling behaviour, summed over
+/// every execution context. `uploads` counts every host-to-device slot write,
+/// including the `u32` index slots uploaded by `Gather`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VkStats {
     pub uploads: u64,
@@ -56,35 +60,25 @@ pub(crate) const PUSH_WORDS: usize = 32;
 /// Maximum descriptor sets a single batch may record before it is submitted.
 pub(crate) const MAX_SETS: u32 = 1024;
 
+/// Upper bound on execution contexts, whatever the queue family provides.
+pub(crate) const MAX_CONTEXTS: usize = 4;
+
+/// One execution context: a dedicated queue with its own command buffer, fence
+/// and descriptor pool. It records dispatches into a single batch and submits
+/// them without holding any lock another context needs.
 pub struct VkCtx {
-    pub(crate) device: ash::Device,
+    pub(crate) dev: Arc<Shared>,
     pub(crate) queue: vk::Queue,
     pub(crate) cmd_pool: vk::CommandPool,
     pub(crate) cmd: vk::CommandBuffer,
     pub(crate) fence: vk::Fence,
-    pub(crate) desc_layout: vk::DescriptorSetLayout,
-    pub(crate) pipe_layout: vk::PipelineLayout,
     pub(crate) desc_pool: vk::DescriptorPool,
-    pub(crate) pipe_cache: vk::PipelineCache,
-    pub(crate) pipelines: HashMap<Shader, vk::Pipeline>,
+    pub(crate) local_pipes: HashMap<Shader, vk::Pipeline>,
     pub(crate) free_bufs: Vec<Buf>,
     pub(crate) pending_free: Vec<Buf>,
-    pub(crate) slots: HashMap<u64, Slot>,
-    pub(crate) next_id: u64,
-    pub(crate) owner: u64,
-    pub(crate) dummy: Buf,
     pub(crate) batch_open: bool,
     pub(crate) batch_dispatches: u32,
     pub(crate) sets_used: u32,
-    pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
-    pub(crate) max_groups: [u32; 3],
-    pub(crate) max_invocations: u32,
-    pub(crate) max_storage_range: u64,
-    pub(crate) max_push: u32,
-    pub stats: VkStats,
-    instance: ash::Instance,
-    pub device_name: String,
-    _entry: ash::Entry,
 }
 
 unsafe impl Send for VkCtx {}
@@ -92,31 +86,26 @@ unsafe impl Send for VkCtx {}
 impl Drop for VkCtx {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
-            for p in self.pipelines.values() {
-                self.device.destroy_pipeline(*p, None);
-            }
-            self.device.destroy_pipeline_cache(self.pipe_cache, None);
-            self.device.destroy_pipeline_layout(self.pipe_layout, None);
-            self.device
-                .destroy_descriptor_set_layout(self.desc_layout, None);
-            self.device.destroy_descriptor_pool(self.desc_pool, None);
-            self.device.destroy_command_pool(self.cmd_pool, None);
-            self.device.destroy_fence(self.fence, None);
-            self.destroy_buf(self.dummy);
-            for s in self.slots.values() {
-                self.destroy_buf(s.buf);
-            }
-            for b in &self.free_bufs {
-                self.destroy_buf(*b);
-            }
-            for b in &self.pending_free {
-                self.destroy_buf(*b);
-            }
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+            let _ = self.dev.device.queue_wait_idle(self.queue);
+            self.dev
+                .device
+                .destroy_descriptor_pool(self.desc_pool, None);
+            self.dev.device.destroy_command_pool(self.cmd_pool, None);
+            self.dev.device.destroy_fence(self.fence, None);
+        }
+        for b in self.free_bufs.drain(..) {
+            self.dev.destroy_buf(b);
+        }
+        for b in self.pending_free.drain(..) {
+            self.dev.destroy_buf(b);
         }
     }
+}
+
+/// Device state plus one execution context per compute queue.
+pub struct VkPool {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) execs: Vec<Mutex<VkCtx>>,
 }
 
 pub(crate) fn shader_spv(shader: Shader) -> &'static [u8] {

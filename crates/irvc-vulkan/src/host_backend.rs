@@ -116,7 +116,7 @@ impl Backend for VulkanBackend {
         b: &Tensor,
         attr: &GruAttr,
     ) -> Result<GruOutput> {
-        let mut ctx = self.lock()?;
+        let mut ctx = self.exec()?;
         let mut devs = Vec::with_capacity(4);
         for t in [x, w, r, b] {
             match ctx.upload(t) {

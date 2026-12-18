@@ -1,14 +1,22 @@
-//! Context construction: loader/instance/device selection and handle creation.
+//! Device bring-up: loader/instance/device selection and context creation.
+//!
+//! The compute queue family with the most queues is chosen so every execution
+//! context submits on its own queue; the queue count is capped by
+//! [`MAX_CONTEXTS`].
 
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
 use irvc_core::{Error, Result};
 
-use super::{Buf, MAX_SETS, NEXT_OWNER, PUSH_WORDS, VkCtx, VkStats, verr};
+use super::buffers::alloc_buf_raw;
+use super::context::create_ctx;
+use super::shared::{Shared, SharedStats, SlotTable};
+use super::{Buf, MAX_CONTEXTS, NEXT_OWNER, PUSH_WORDS, VkPool, verr};
 
 struct DeviceProps {
     device_name: String,
@@ -16,29 +24,32 @@ struct DeviceProps {
     limits: vk::PhysicalDeviceLimits,
 }
 
-struct DeviceHandles {
-    device: ash::Device,
-    queue: vk::Queue,
-    cmd_pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+/// Compute queue family and the queues created from it.
+struct ComputeFamily {
+    physical: vk::PhysicalDevice,
+    index: u32,
+    queues: u32,
 }
 
-struct LayoutHandles {
-    desc_layout: vk::DescriptorSetLayout,
-    pipe_layout: vk::PipelineLayout,
-    desc_pool: vk::DescriptorPool,
-    pipe_cache: vk::PipelineCache,
+impl ComputeFamily {
+    /// Execution contexts created on this family: one per queue, capped.
+    fn ctx_count(&self) -> usize {
+        (self.queues as usize).clamp(1, MAX_CONTEXTS)
+    }
 }
 
-struct CtxParts {
+/// Everything needed to assemble the shared device state.
+struct PoolParts {
     entry: ash::Entry,
     instance: ash::Instance,
     device_name: String,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     limits: vk::PhysicalDeviceLimits,
-    handles: DeviceHandles,
-    layouts: LayoutHandles,
+    device: ash::Device,
+    dummy: Buf,
+    desc_layout: vk::DescriptorSetLayout,
+    pipe_layout: vk::PipelineLayout,
+    pipe_cache: vk::PipelineCache,
 }
 
 fn load_entry() -> Result<ash::Entry> {
@@ -58,17 +69,24 @@ fn create_instance(entry: &ash::Entry) -> Result<ash::Instance> {
     unsafe { entry.create_instance(&inst_info, None) }.map_err(|e| verr("create instance", e))
 }
 
-fn pick_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> {
+/// Pick the compute queue family with the most queues on the first physical
+/// device that has one.
+fn pick_device(instance: &ash::Instance) -> Result<ComputeFamily> {
     let physicals = unsafe { instance.enumerate_physical_devices() }
         .map_err(|e| verr("enumerate physical devices", e))?;
     for pd in physicals {
         let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-        if let Some((idx, _)) = qf
+        let best = qf
             .iter()
             .enumerate()
-            .find(|(_, q)| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
-        {
-            return Ok((pd, idx as u32));
+            .filter(|(_, q)| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .max_by_key(|(_, q)| q.queue_count);
+        if let Some((idx, q)) = best {
+            return Ok(ComputeFamily {
+                physical: pd,
+                index: idx as u32,
+                queues: q.queue_count,
+            });
         }
     }
     unsafe { instance.destroy_instance(None) };
@@ -93,41 +111,16 @@ fn query_props(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Device
     }
 }
 
-fn create_device_handles(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-    qf: u32,
-) -> Result<DeviceHandles> {
-    let priorities = [1.0f32];
+/// Create the logical device with one queue per execution context.
+fn create_device(instance: &ash::Instance, fam: &ComputeFamily) -> Result<ash::Device> {
+    let priorities = vec![1.0f32; fam.ctx_count()];
     let q_info = vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(qf)
+        .queue_family_index(fam.index)
         .queue_priorities(&priorities);
     let dev_info =
         vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&q_info));
-    let device = unsafe { instance.create_device(physical, &dev_info, None) }
-        .map_err(|e| verr("create device", e))?;
-    let queue = unsafe { device.get_device_queue(qf, 0) };
-
-    let pool_info = vk::CommandPoolCreateInfo::default()
-        .queue_family_index(qf)
-        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-    let cmd_pool = unsafe { device.create_command_pool(&pool_info, None) }
-        .map_err(|e| verr("create command pool", e))?;
-    let alloc_info = vk::CommandBufferAllocateInfo::default()
-        .command_pool(cmd_pool)
-        .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(1);
-    let cmd = unsafe { device.allocate_command_buffers(&alloc_info) }
-        .map_err(|e| verr("allocate command buffer", e))?[0];
-    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-        .map_err(|e| verr("create fence", e))?;
-    Ok(DeviceHandles {
-        device,
-        queue,
-        cmd_pool,
-        cmd,
-        fence,
-    })
+    unsafe { instance.create_device(fam.physical, &dev_info, None) }
+        .map_err(|e| verr("create device", e))
 }
 
 fn create_descriptor_layout(
@@ -157,91 +150,68 @@ fn create_descriptor_layout(
     Ok((desc_layout, pipe_layout))
 }
 
-fn create_pools(device: &ash::Device) -> Result<(vk::DescriptorPool, vk::PipelineCache)> {
-    let sizes = [vk::DescriptorPoolSize::default()
-        .ty(vk::DescriptorType::STORAGE_BUFFER)
-        .descriptor_count(6 * MAX_SETS)];
-    let dp_info = vk::DescriptorPoolCreateInfo::default()
-        .pool_sizes(&sizes)
-        .max_sets(MAX_SETS);
-    let desc_pool = unsafe { device.create_descriptor_pool(&dp_info, None) }
-        .map_err(|e| verr("create descriptor pool", e))?;
-    let pipe_cache =
-        unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
-            .map_err(|e| verr("create pipeline cache", e))?;
-    Ok((desc_pool, pipe_cache))
+fn create_pipeline_cache(device: &ash::Device) -> Result<vk::PipelineCache> {
+    unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+        .map_err(|e| verr("create pipeline cache", e))
 }
 
-fn assemble(p: CtxParts) -> VkCtx {
-    VkCtx {
-        device: p.handles.device,
-        queue: p.handles.queue,
-        cmd_pool: p.handles.cmd_pool,
-        cmd: p.handles.cmd,
-        fence: p.handles.fence,
-        desc_layout: p.layouts.desc_layout,
-        pipe_layout: p.layouts.pipe_layout,
-        desc_pool: p.layouts.desc_pool,
-        pipe_cache: p.layouts.pipe_cache,
-        pipelines: HashMap::new(),
-        free_bufs: Vec::new(),
-        pending_free: Vec::new(),
-        slots: HashMap::new(),
-        next_id: 1,
-        owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
-        dummy: Buf {
-            buffer: vk::Buffer::null(),
-            mem: vk::DeviceMemory::null(),
-            size: 0,
-            mapped: std::ptr::null_mut(),
-        },
-        batch_open: false,
-        batch_dispatches: 0,
-        sets_used: 0,
+fn assemble(p: PoolParts) -> Shared {
+    Shared {
+        device: p.device,
+        instance: p.instance,
+        device_name: p.device_name,
         mem_props: p.mem_props,
         max_groups: p.limits.max_compute_work_group_count,
         max_invocations: p.limits.max_compute_work_group_invocations,
         max_storage_range: u64::from(p.limits.max_storage_buffer_range),
         max_push: p.limits.max_push_constants_size,
-        stats: VkStats::default(),
-        instance: p.instance,
-        device_name: p.device_name,
+        desc_layout: p.desc_layout,
+        pipe_layout: p.pipe_layout,
+        pipe_cache: p.pipe_cache,
+        pipelines: Mutex::new(HashMap::new()),
+        slots: SlotTable::new(),
+        dummy: p.dummy,
+        owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+        stats: SharedStats::default(),
         _entry: p.entry,
     }
 }
 
-impl VkCtx {
+impl VkPool {
     pub fn new() -> Result<Self> {
         let entry = load_entry()?;
         let instance = create_instance(&entry)?;
-        let (physical, qf) = pick_device(&instance)?;
-        let props = query_props(&instance, physical);
-        let handles = create_device_handles(&instance, physical, qf)?;
-        let (desc_layout, pipe_layout) = create_descriptor_layout(&handles.device)?;
-        let (desc_pool, pipe_cache) = create_pools(&handles.device)?;
-        let parts = CtxParts {
+        let fam = pick_device(&instance)?;
+        let props = query_props(&instance, fam.physical);
+        let device = create_device(&instance, &fam)?;
+        let (desc_layout, pipe_layout) = create_descriptor_layout(&device)?;
+        let pipe_cache = create_pipeline_cache(&device)?;
+        let dummy = alloc_buf_raw(&device, &props.mem_props, 16)?;
+        let shared = Arc::new(assemble(PoolParts {
             entry,
             instance,
             device_name: props.device_name,
             mem_props: props.mem_props,
             limits: props.limits,
-            handles,
-            layouts: LayoutHandles {
-                desc_layout,
-                pipe_layout,
-                desc_pool,
-                pipe_cache,
-            },
-        };
-        let mut ctx = assemble(parts);
-        if ctx.max_push < (PUSH_WORDS * 4) as u32 {
+            device,
+            dummy,
+            desc_layout,
+            pipe_layout,
+            pipe_cache,
+        }));
+        if shared.max_push < (PUSH_WORDS * 4) as u32 {
             return Err(Error::backend(format!(
                 "vulkan maxPushConstantsSize {} < required {}",
-                ctx.max_push,
+                shared.max_push,
                 PUSH_WORDS * 4
             )));
         }
-        ctx.dummy = ctx.create_buf(16)?;
-        Ok(ctx)
+        let count = fam.ctx_count();
+        let mut execs = Vec::with_capacity(count);
+        for i in 0..count as u32 {
+            let queue = unsafe { shared.device.get_device_queue(fam.index, i) };
+            execs.push(Mutex::new(create_ctx(&shared, queue, fam.index)?));
+        }
+        Ok(Self { shared, execs })
     }
 }
