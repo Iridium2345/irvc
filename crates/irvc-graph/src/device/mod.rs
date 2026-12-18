@@ -9,6 +9,7 @@
 mod ctx;
 mod kernel;
 mod ops;
+mod select;
 mod value;
 
 pub(crate) use ctx::DevCtx;
@@ -70,6 +71,9 @@ pub(crate) fn can_run_dev(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> bool {
                     .is_some()
         }
         "Conv" | "ConvTranspose" | "MatMul" | "Gemm" => is_f32(at(0)) && is_f32(at(1)),
+        "Equal" | "Less" | "Greater" => is_f32(at(0)) && is_f32(at(1)),
+        "Where" => is_dev(at(0)) && is_f32(at(1)) && is_f32(at(2)),
+        "CumSum" => is_f32(at(0)) && at(1).and_then(|s| s.as_ref().and_then(|v| v.host())).is_some(),
         "LayerNormalization" => {
             ctx.n_outputs == 1 && is_f32(at(0)) && is_f32(at(1)) && is_f32(at(2))
         }

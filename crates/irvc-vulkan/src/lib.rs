@@ -48,6 +48,9 @@ pub enum Shader {
     Transpose,
     Copy,
     Gather,
+    Cmp,
+    Select,
+    CumSum,
 }
 
 impl Shader {

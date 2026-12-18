@@ -127,5 +127,8 @@ pub(crate) fn shader_spv(shader: Shader) -> &'static [u8] {
         Shader::Transpose => include_bytes!(concat!(env!("OUT_DIR"), "/transpose.spv")),
         Shader::Copy => include_bytes!(concat!(env!("OUT_DIR"), "/copy.spv")),
         Shader::Gather => include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv")),
+        Shader::Cmp => include_bytes!(concat!(env!("OUT_DIR"), "/cmp.spv")),
+        Shader::Select => include_bytes!(concat!(env!("OUT_DIR"), "/select.spv")),
+        Shader::CumSum => include_bytes!(concat!(env!("OUT_DIR"), "/cumsum.spv")),
     }
 }

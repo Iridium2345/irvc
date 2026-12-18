@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float o[]; };
+layout(set = 0, binding = 2) readonly buffer In0 { float x[]; };
+layout(push_constant) uniform Params { uint p[32]; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint outer = p[0];
+    uint depth = p[1];
+    uint inner = p[2];
+    uint lines = outer * inner;
+    if (id >= lines) return;
+    uint ou = id / inner;
+    uint ii = id % inner;
+    uint exclusive = p[3];
+    uint reverse = p[4];
+    float acc = 0.0;
+    for (uint t = 0u; t < depth; ++t) {
+        uint dd = (reverse != 0u) ? (depth - 1u - t) : t;
+        uint pos = (ou * depth + dd) * inner + ii;
+        float v = x[pos];
+        if (exclusive != 0u) {
+            o[pos] = acc;
+            acc += v;
+        } else {
+            acc += v;
+            o[pos] = acc;
+        }
+    }
+}

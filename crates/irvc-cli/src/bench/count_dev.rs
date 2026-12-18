@@ -184,6 +184,32 @@ impl DeviceExec for CountingDev<'_> {
         self.elems(&out, 1);
         Ok(out)
     }
+    fn compare(
+        &self,
+        op: irvc_backend::CmpKind,
+        a: &DevTensor,
+        b: &DevTensor,
+    ) -> Result<DevTensor> {
+        let out = self.inner.compare(op, a, b)?;
+        self.elems(&out, 1);
+        Ok(out)
+    }
+    fn select(&self, cond: &DevTensor, x: &DevTensor, y: &DevTensor) -> Result<DevTensor> {
+        let out = self.inner.select(cond, x, y)?;
+        self.elems(&out, 1);
+        Ok(out)
+    }
+    fn cumsum(
+        &self,
+        x: &DevTensor,
+        axis: usize,
+        exclusive: bool,
+        reverse: bool,
+    ) -> Result<DevTensor> {
+        let out = self.inner.cumsum(x, axis, exclusive, reverse)?;
+        self.elems(&out, 1);
+        Ok(out)
+    }
     fn pad(&self, x: &DevTensor, spec: &irvc_backend::PadSpec) -> Result<DevTensor> {
         self.inner.pad(x, spec)
     }

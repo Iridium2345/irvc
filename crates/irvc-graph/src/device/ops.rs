@@ -23,6 +23,9 @@ pub(super) fn exec_kernel_edge(
         "AveragePool" => dev_average_pool(ctx, dc, srcs),
         "Resize" => dev_resize(ctx, dc, srcs),
         "GRU" => exec_gru(ctx, dc, srcs),
+        "Equal" | "Less" | "Greater" | "Where" | "CumSum" => {
+            super::select::exec_kernel(ctx, dc, srcs)
+        }
         other => Err(Error::unsupported(other)),
     }
 }

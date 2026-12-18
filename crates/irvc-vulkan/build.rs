@@ -21,6 +21,9 @@ const SHADERS: &[&str] = &[
     "transpose",
     "copy",
     "gather",
+    "cmp",
+    "select",
+    "cumsum",
 ];
 
 fn main() {

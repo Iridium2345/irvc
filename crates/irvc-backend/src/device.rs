@@ -13,6 +13,14 @@ use crate::{
     ReduceOp, ResizeAttr, SliceSpec, UnaryOp,
 };
 
+/// Comparison kind for [`DeviceExec::compare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpKind {
+    Equal,
+    Less,
+    Greater,
+}
+
 /// Handle to a tensor resident in a backend's device memory.
 ///
 /// `owner` identifies the device context; a handle is rejected by any other
@@ -121,6 +129,23 @@ pub trait DeviceExec: Send + Sync {
     ) -> Result<DevTensor>;
 
     fn resize(&self, x: &DevTensor, scales: &[f32], attr: &ResizeAttr) -> Result<DevTensor>;
+
+    /// Elementwise comparison with broadcasting: output is an F32 mask
+    /// (`1.0` where the comparison holds, `0.0` otherwise).
+    fn compare(&self, op: CmpKind, a: &DevTensor, b: &DevTensor) -> Result<DevTensor>;
+
+    /// Select `x` where `cond` is non-zero and `y` elsewhere, with
+    /// broadcasting over all three operands.
+    fn select(&self, cond: &DevTensor, x: &DevTensor, y: &DevTensor) -> Result<DevTensor>;
+
+    /// Prefix sum along `axis` (`exclusive`/`reverse` follow ONNX CumSum).
+    fn cumsum(
+        &self,
+        x: &DevTensor,
+        axis: usize,
+        exclusive: bool,
+        reverse: bool,
+    ) -> Result<DevTensor>;
 
     /// Constant-mode pad described by `spec`; `spec.out_shape` and `spec.pads`
     /// match the rank of `x` and every output dim is positive.

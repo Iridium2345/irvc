@@ -63,7 +63,13 @@ impl Graph {
                         let dev = inputs.dev.ok_or_else(|| {
                             Error::inference(format!("{inp}: no device to materialise host copy"))
                         })?;
-                        bufs.push(Some(Cow::Owned(dev.download(d)?)));
+                        // RandomNormalLike reads only the input's shape/dtype.
+                        if node.op_type == "RandomNormalLike" {
+                            let zeros = vec![0.0f32; d.numel()];
+                            bufs.push(Some(Cow::Owned(Tensor::new_f32(d.shape.clone(), zeros)?)));
+                        } else {
+                            bufs.push(Some(Cow::Owned(dev.download(d)?)));
+                        }
                     }
                 }
             } else if let Some(t) = inputs.feeds.get(inp) {

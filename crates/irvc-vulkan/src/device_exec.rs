@@ -1,8 +1,8 @@
 //! [`DeviceExec`] implementation forwarding to the Vulkan kernel modules.
 
 use irvc_backend::{
-    BinaryOp, ConvAttr, ConvTransposeAttr, DevGruOutput, DevTensor, DeviceExec, GemmAttr, GruAttr,
-    LayerNormAttr, PadSpec, PoolAttr, ReduceOp, ResizeAttr, SliceSpec, UnaryOp,
+    BinaryOp, CmpKind, ConvAttr, ConvTransposeAttr, DevGruOutput, DevTensor, DeviceExec, GemmAttr,
+    GruAttr, LayerNormAttr, PadSpec, PoolAttr, ReduceOp, ResizeAttr, SliceSpec, UnaryOp,
 };
 use irvc_core::{Result, Tensor};
 
@@ -129,6 +129,24 @@ impl DeviceExec for VulkanBackend {
 
     fn resize(&self, x: &DevTensor, scales: &[f32], attr: &ResizeAttr) -> Result<DevTensor> {
         self.with_ctx(|c| ops_math::resize_op(c, x, scales, attr))
+    }
+
+    fn compare(&self, op: CmpKind, a: &DevTensor, b: &DevTensor) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_math::compare_op(c, op, a, b))
+    }
+
+    fn select(&self, cond: &DevTensor, x: &DevTensor, y: &DevTensor) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_math::select_op(c, cond, x, y))
+    }
+
+    fn cumsum(
+        &self,
+        x: &DevTensor,
+        axis: usize,
+        exclusive: bool,
+        reverse: bool,
+    ) -> Result<DevTensor> {
+        self.with_ctx(|c| ops_math::cumsum_op(c, x, axis, exclusive, reverse))
     }
 
     fn pad(&self, x: &DevTensor, spec: &PadSpec) -> Result<DevTensor> {

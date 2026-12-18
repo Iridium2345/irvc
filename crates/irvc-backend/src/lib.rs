@@ -8,7 +8,7 @@
 
 pub mod device;
 
-pub use device::{DevGruOutput, DevTensor, DeviceExec};
+pub use device::{CmpKind, DevGruOutput, DevTensor, DeviceExec};
 
 use irvc_core::{Result, Tensor};
 
