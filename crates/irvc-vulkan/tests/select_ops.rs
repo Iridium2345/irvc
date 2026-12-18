@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::HashMap;
 
-use common::{attr, check, feed, init_f32, model, node};
+use common::{attr, check, feed, model, node};
 use irvc_onnx::{AttrValue, TensorProto};
 
 fn init_scalar(name: &str, v: f32) -> TensorProto {
@@ -82,5 +82,4 @@ fn cumsum_reverse_exclusive_on_device() {
     f.insert("x".to_string(), feed(&[3, 2]));
     let y = check("cumsum rev excl", &m, &f, 1);
     assert_eq!(y.shape, vec![3, 2]);
-    let _ = init_f32;
 }

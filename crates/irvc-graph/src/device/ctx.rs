@@ -5,7 +5,11 @@ use irvc_core::{Error, Result, Tensor};
 
 use super::{Src, Val};
 
-/// Drop device-cached handles that belong to another device context.
+/// Drop cached device handles that belong to another device context.
+///
+/// A handle from a different device cannot be released through `dev` (its
+/// slots live in that device's table), so the entries are dropped here and
+/// their buffers are freed when that device's shared state is torn down.
 pub(crate) fn prune_caches(
     weights: &mut HashMap<(u64, String), DevTensor>,
     small: &mut super::SmallCache,
@@ -13,12 +17,7 @@ pub(crate) fn prune_caches(
 ) {
     let owner = dev.device_id();
     weights.retain(|(o, _), _| *o == owner);
-    let stale: Vec<(u64, String)> = small.keys().filter(|(o, _)| *o != owner).cloned().collect();
-    for k in stale {
-        if let Some((_, t)) = small.remove(&k) {
-            dev.release(t);
-        }
-    }
+    small.retain(|(o, _), _| *o == owner);
 }
 
 /// Per-run device state: persistent weight handles plus uploads of host values
@@ -26,7 +25,8 @@ pub(crate) fn prune_caches(
 ///
 /// Host-computed small constants (scalar shape arithmetic, per-head vectors)
 /// are cached across runs by value: a re-upload happens only when the bits
-/// change. Larger host values stay per-run temps.
+/// change. Graph feeds are never cached: they are uploaded per run. Larger
+/// host values stay per-run temps.
 pub(crate) struct DevCtx<'a> {
     pub(crate) dev: &'a dyn DeviceExec,
     pub(crate) owner: u64,
@@ -78,16 +78,30 @@ impl<'a> DevCtx<'a> {
         }
         let d = self.dev.upload(t)?;
         if let Some(bits) = small_bits(t) {
-            if let Some((_, old)) = self.small.insert(key.clone(), (bits, d)) {
+            let prev = self.small.insert(key.clone(), (bits, d));
+            if let Some((_, old)) = prev {
                 self.dev.release(old);
             }
-            let (cached, d) = self.small.get(&key).expect("just inserted");
-            let _ = cached;
-            let shape = d.shape.clone();
-            let h = self.dev.view(d, shape)?;
+            let Some((_, cached)) = self.small.get(&key) else {
+                return Err(Error::backend(format!(
+                    "small-constant cache lost `{name}` after insert"
+                )));
+            };
+            let shape = cached.shape.clone();
+            let h = self.dev.view(cached, shape)?;
             self.temps.insert(name.to_string(), h);
             return Ok(());
         }
+        self.temps.insert(name.to_string(), d);
+        Ok(())
+    }
+
+    /// Upload a graph feed for this run only; feeds change every run.
+    fn upload_feed(&mut self, name: &str, t: &Tensor) -> Result<()> {
+        if self.temps.contains_key(name) {
+            return Ok(());
+        }
+        let d = self.dev.upload(t)?;
         self.temps.insert(name.to_string(), d);
         Ok(())
     }
@@ -120,7 +134,7 @@ impl<'a> DevCtx<'a> {
         for &i in idxs {
             match srcs.get(i) {
                 Some(Some(Src::Env(name, Val::Host(t)))) => self.upload_temp(name, t)?,
-                Some(Some(Src::Feed(name, t))) => self.upload_temp(name, t)?,
+                Some(Some(Src::Feed(name, t))) => self.upload_feed(name, t)?,
                 Some(Some(Src::Init(name, t))) => self.upload_weight(name, t)?,
                 _ => {}
             }

@@ -8,11 +8,16 @@ use crate::Shader;
 use crate::batch::{Launch, grid1, one};
 use crate::vk::VkCtx;
 
+/// Reject element counts that do not fit the `u32` push-constant slots.
+fn u32_len(label: &str, n: usize) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Error::shape(format!("{label} {n} exceeds u32 range")))
+}
+
 /// Push the broadcast strides of one operand over `out_shape`.
 fn push_strides(params: &mut Vec<u32>, shape: &[usize], out: &[usize]) -> Result<()> {
     let st = broadcast_strides(shape, out)?;
     for d in 0..MAX_RANK {
-        params.push(st.get(d).copied().unwrap_or(0) as u32);
+        params.push(u32_len("stride", st.get(d).copied().unwrap_or(0))?);
     }
     Ok(())
 }
@@ -34,9 +39,9 @@ pub(crate) fn compare_op(
         CmpKind::Greater => 2,
     };
     let n: usize = out_shape.iter().product();
-    let mut params = vec![n as u32, code, rank as u32];
+    let mut params = vec![u32_len("compare elements", n)?, code, rank as u32];
     for d in 0..MAX_RANK {
-        params.push(out_shape.get(d).copied().unwrap_or(1) as u32);
+        params.push(u32_len("dim", out_shape.get(d).copied().unwrap_or(1))?);
     }
     push_strides(&mut params, &a.shape, &out_shape)?;
     push_strides(&mut params, &b.shape, &out_shape)?;
@@ -63,9 +68,9 @@ pub(crate) fn select_op(
         return Err(Error::unsupported("vulkan select rank > 6"));
     }
     let n: usize = out_shape.iter().product();
-    let mut params = vec![n as u32, rank as u32];
+    let mut params = vec![u32_len("select elements", n)?, rank as u32];
     for d in 0..MAX_RANK {
-        params.push(out_shape.get(d).copied().unwrap_or(1) as u32);
+        params.push(u32_len("dim", out_shape.get(d).copied().unwrap_or(1))?);
     }
     push_strides(&mut params, &cond.shape, &out_shape)?;
     push_strides(&mut params, &x.shape, &out_shape)?;
@@ -96,9 +101,9 @@ pub(crate) fn cumsum_op(
     let inner: usize = x.shape[axis + 1..].iter().product();
     let lines = outer * inner;
     let params = [
-        outer as u32,
-        depth as u32,
-        inner as u32,
+        u32_len("cumsum outer", outer)?,
+        u32_len("cumsum depth", depth)?,
+        u32_len("cumsum inner", inner)?,
         u32::from(exclusive),
         u32::from(reverse),
     ];

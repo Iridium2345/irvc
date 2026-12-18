@@ -30,6 +30,21 @@ pub(crate) fn is_f32(s: Option<&Option<Src<'_>>>) -> bool {
     matches!(s, Some(Some(src)) if src.dtype() == DType::F32)
 }
 
+/// Whether a tensor fits the device kernels: rank within `DEVICE_MAX_RANK` and
+/// at least one element. Values outside stay on the host path.
+fn dev_shape_ok(s: Option<&Option<Src<'_>>>) -> bool {
+    match s {
+        None => true,
+        Some(None) => true,
+        Some(Some(src)) => match src.shape() {
+            Some(sh) => {
+                sh.len() <= irvc_backend::DEVICE_MAX_RANK && sh.iter().product::<usize>() > 0
+            }
+            None => false,
+        },
+    }
+}
+
 fn is_dev(s: Option<&Option<Src<'_>>>) -> bool {
     matches!(s, Some(Some(Src::Env(_, Val::Dev(_)))))
 }
@@ -66,34 +81,56 @@ pub(crate) fn can_run_dev(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> bool {
         return is_dev(at(0));
     }
     match op {
-        "Identity" | "Shape" => is_dev(at(0)),
+        "Identity" | "Shape" | "Reshape" | "Unsqueeze" | "Squeeze" => is_dev(at(0)),
         "Cast" => is_dev(at(0)) && ctx.attrs.int("to") == Some(1),
-        "Reshape" | "Unsqueeze" | "Squeeze" => is_dev(at(0)),
         "Softmax" | "AveragePool" => is_f32(at(0)),
-        "Resize" => {
-            is_f32(at(0))
-                && at(3).is_none_or(|s| s.is_none())
-                && at(2)
-                    .and_then(|s| s.as_ref().and_then(|x| x.host()))
-                    .or_else(|| at(1).and_then(|s| s.as_ref().and_then(|x| x.host())))
-                    .is_some()
-        }
+        "Resize" => resize_dev_ok(srcs),
         "Conv" | "ConvTranspose" | "MatMul" | "Gemm" => is_f32(at(0)) && is_f32(at(1)),
-        "Equal" | "Less" | "Greater" => is_f32(at(0)) && is_f32(at(1)),
-        "Where" => is_dev(at(0)) && is_f32(at(1)) && is_f32(at(2)),
-        "CumSum" => is_f32(at(0)) && at(1).and_then(|s| s.as_ref().and_then(|v| v.host())).is_some(),
-        "LayerNormalization" => {
-            ctx.n_outputs == 1 && is_f32(at(0)) && is_f32(at(1)) && is_f32(at(2))
-        }
-        "InstanceNormalization" => is_f32(at(0)) && is_f32(at(1)) && is_f32(at(2)),
-        "BatchNormalization" => {
-            ctx.n_outputs == 1
-                && is_f32(at(0))
-                && (1..5).all(|i| {
-                    matches!(at(i), Some(Some(src)) if src.dtype() == DType::F32 && src.host().is_some())
-                })
-        }
-        "GRU" => (0..4).all(|i| is_f32(at(i))),
+        "Equal" | "Less" | "Greater" => select_ok(srcs, &[0, 1]),
+        "Where" => is_dev(at(0)) && select_ok(srcs, &[0, 1, 2]),
+        "CumSum" => cumsum_ok(srcs),
+        "LayerNormalization" => ctx.n_outputs == 1 && all_f32(srcs, &[0, 1, 2]),
+        "InstanceNormalization" => all_f32(srcs, &[0, 1, 2]),
+        "BatchNormalization" => bn_ok(ctx, srcs),
+        "GRU" => all_f32(srcs, &[0, 1, 2, 3]),
         _ => false,
     }
+}
+
+fn all_f32(srcs: &[Option<Src<'_>>], idxs: &[usize]) -> bool {
+    idxs.iter().all(|&i| is_f32(srcs.get(i)))
+}
+
+fn select_ok(srcs: &[Option<Src<'_>>], idxs: &[usize]) -> bool {
+    all_f32(srcs, idxs) && idxs.iter().all(|&i| dev_shape_ok(srcs.get(i)))
+}
+
+fn cumsum_ok(srcs: &[Option<Src<'_>>]) -> bool {
+    is_f32(srcs.first())
+        && dev_shape_ok(srcs.first())
+        && srcs
+            .get(1)
+            .and_then(|s| s.as_ref().and_then(|v| v.host()))
+            .is_some()
+}
+
+fn resize_dev_ok(srcs: &[Option<Src<'_>>]) -> bool {
+    let at = |i: usize| srcs.get(i);
+    is_f32(at(0))
+        && at(3).is_none_or(|s| s.is_none())
+        && at(2)
+            .and_then(|s| s.as_ref().and_then(|x| x.host()))
+            .or_else(|| at(1).and_then(|s| s.as_ref().and_then(|x| x.host())))
+            .is_some()
+}
+
+fn bn_ok(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> bool {
+    ctx.n_outputs == 1
+        && is_f32(srcs.first())
+        && (1..5).all(|i| {
+            matches!(
+                srcs.get(i),
+                Some(Some(src)) if src.dtype() == DType::F32 && src.host().is_some()
+            )
+        })
 }

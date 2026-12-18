@@ -40,7 +40,7 @@ pub struct OpTiming {
     pub ms: f64,
 }
 
-pub use device::SmallCache;
+use device::SmallCache;
 
 /// Loaded ONNX graph plus initializer weights.
 pub struct Graph {

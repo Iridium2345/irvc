@@ -82,8 +82,10 @@ impl VkCtx {
     /// Precondition: the caller releases a handle only after every batch that
     /// may reference its buffer is this context's own open batch. The graph
     /// executor creates and releases handles inside one run on one thread, and
-    /// cached weights are released under the graph's run lock, so no other
-    /// context has the buffer in flight.
+    /// cached weights / small constants are released under the graph's run lock
+    /// (including replacement inside the value-addressed small cache, which
+    /// releases the replaced handle on the context that runs the graph), so no
+    /// other context has the buffer in flight.
     pub fn release(&mut self, t: DevTensor) {
         if t.owner != self.dev.owner {
             return;

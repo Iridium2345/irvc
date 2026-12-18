@@ -5,6 +5,7 @@ use irvc_core::{Error, Result};
 
 use super::{DevCtx, Src};
 use crate::exec::ExecCtx;
+use crate::host_ops;
 
 pub(super) fn exec_kernel(
     ctx: &ExecCtx<'_>,
@@ -36,6 +37,9 @@ fn dev_compare(
     Ok(vec![dc.dev.compare(kind, a, b)?])
 }
 
+/// Selection with a device-resident mask. Masks on the device path are F32
+/// tensors where `0.0` is false; the host path accepts bool/int conditions and
+/// rejects F32, so a host F32 condition cannot reach this branch.
 fn dev_select(
     ctx: &ExecCtx<'_>,
     dc: &DevCtx<'_>,
@@ -66,12 +70,8 @@ fn dev_cumsum(
         .first()
         .copied()
         .ok_or_else(|| Error::inference("CumSum: empty axis"))?;
-    let rank = x.shape.len();
-    let ax = if axis < 0 { axis + rank as i64 } else { axis };
-    if ax < 0 || ax >= rank as i64 {
-        return Err(Error::shape(format!("CumSum axis {axis} out of range")));
-    }
+    let ax = host_ops::norm_axis(axis, x.shape.len())?;
     let exclusive = ctx.attrs.int_or("exclusive", 0) != 0;
     let reverse = ctx.attrs.int_or("reverse", 0) != 0;
-    Ok(vec![dc.dev.cumsum(x, ax as usize, exclusive, reverse)?])
+    Ok(vec![dc.dev.cumsum(x, ax, exclusive, reverse)?])
 }

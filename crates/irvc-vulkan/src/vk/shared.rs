@@ -151,7 +151,10 @@ pub(crate) struct Shared {
     pub(super) _entry: ash::Entry,
 }
 
-/// Moving the handle pair between threads moves no memory ownership.
+/// Moving the handle pair between threads moves no memory ownership: the mapped
+/// host pointers in [`Buf`] are only read or written through a slot handle or a
+/// context's own buffer pool lock, so `Send` on the handle pair needs no further
+/// invariant.
 unsafe impl Send for Shared {}
 
 /// The mapped host pointers in [`Buf`] are only touched through a slot handle

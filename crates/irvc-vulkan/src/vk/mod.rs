@@ -64,8 +64,9 @@ pub(crate) const MAX_SETS: u32 = 1024;
 pub(crate) const MAX_CONTEXTS: usize = 4;
 
 /// One execution context: a dedicated queue with its own command buffer, fence
-/// and descriptor pool. It records dispatches into a single batch and submits
-/// them without holding any lock another context needs.
+/// and descriptor pool. It records dispatches into a single batch; recording and
+/// submitting hold only per-context state plus the shared locks a slot lookup
+/// or a first-time pipeline build needs (slot shards, pipeline map).
 pub struct VkCtx {
     pub(crate) dev: Arc<Shared>,
     pub(crate) queue: vk::Queue,
