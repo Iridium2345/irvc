@@ -47,6 +47,19 @@ impl<'a> DevCtx<'a> {
         Ok(())
     }
 
+    /// Upload a derived constant (not a model initializer) under `name` once;
+    /// later runs reuse the cached handle.
+    pub(crate) fn upload_derived(&mut self, name: &str, t: &Tensor) -> Result<()> {
+        self.upload_weight(name, t)
+    }
+
+    /// Cached device handle for a derived weight uploaded under `name`.
+    pub(crate) fn weight(&self, name: &str) -> Result<&DevTensor> {
+        self.weights
+            .get(&(self.owner, name.to_string()))
+            .ok_or_else(|| Error::backend(format!("device weight `{name}` missing")))
+    }
+
     /// Ensure the data inputs at `idxs` have device handles.
     pub(crate) fn ensure(&mut self, idxs: &[usize], srcs: &[Option<Src<'_>>]) -> Result<()> {
         for &i in idxs {

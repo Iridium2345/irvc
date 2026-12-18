@@ -29,20 +29,40 @@ pub fn batch_norm(x: &Tensor, params: &BatchNormParams<'_>) -> Result<Tensor> {
             x.shape
         )));
     }
+    let (f, b) = bn_affine(sv, bv, mv, vv, eps);
     let outer = x.shape[0];
     let inner = xv.len() / (outer * c);
     let mut out = vec![0.0f32; xv.len()];
     for n in 0..outer {
         for ch in 0..c {
-            let f = sv[ch] / (vv[ch] + eps).sqrt();
-            let b = bv[ch] - mv[ch] * f;
             let base = (n * c + ch) * inner;
             for j in 0..inner {
-                out[base + j] = xv[base + j] * f + b;
+                out[base + j] = xv[base + j] * f[ch] + b[ch];
             }
         }
     }
     Tensor::new_f32(x.shape.clone(), out)
+}
+
+/// Per-channel affine factors of inference-mode BatchNormalization:
+/// `y = x * f + b` with `f = scale / sqrt(var + eps)` and `b = bias - mean * f`.
+/// Shared by the host kernel and the device rewrite so both use one formula.
+pub fn bn_affine(
+    scale: &[f32],
+    bias: &[f32],
+    mean: &[f32],
+    var: &[f32],
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let c = scale.len();
+    let mut f = Vec::with_capacity(c);
+    let mut b = Vec::with_capacity(c);
+    for ch in 0..c {
+        let fc = scale[ch] / (var[ch] + eps).sqrt();
+        f.push(fc);
+        b.push(bias[ch] - mean[ch] * fc);
+    }
+    (f, b)
 }
 
 pub fn constant_of_shape(shape_t: &Tensor, value: Option<&Tensor>) -> Result<Tensor> {

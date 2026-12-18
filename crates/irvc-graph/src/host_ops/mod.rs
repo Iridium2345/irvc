@@ -9,7 +9,7 @@ mod transpose;
 
 pub use expand::expand;
 pub use index::{concat, gather, slice, split};
-pub use misc::{BatchNormParams, batch_norm, constant_of_shape};
+pub use misc::{BatchNormParams, batch_norm, bn_affine, constant_of_shape};
 pub use pad::pad;
 pub(crate) use plan::{
     concat_plan, gather_indices, gather_plan, pad_shape, slice_ranges, transpose_perm,

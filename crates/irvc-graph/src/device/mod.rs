@@ -74,6 +74,13 @@ pub(crate) fn can_run_dev(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> bool {
             ctx.n_outputs == 1 && is_f32(at(0)) && is_f32(at(1)) && is_f32(at(2))
         }
         "InstanceNormalization" => is_f32(at(0)) && is_f32(at(1)) && is_f32(at(2)),
+        "BatchNormalization" => {
+            ctx.n_outputs == 1
+                && is_f32(at(0))
+                && (1..5).all(|i| {
+                    matches!(at(i), Some(Some(src)) if src.dtype() == DType::F32 && src.host().is_some())
+                })
+        }
         "GRU" => (0..4).all(|i| is_f32(at(i))),
         _ => false,
     }
