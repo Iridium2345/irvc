@@ -125,6 +125,8 @@ impl VkCtx {
         self.batch_open = false;
         self.batch_dispatches = 0;
         self.sets_used = 0;
+        self.pending_reads.clear();
+        self.pending_writes.clear();
         self.batch_limit = crate::vk::adapt_limit(self.batch_limit, ms);
         SharedStats::bump(&self.dev.stats.batches);
         self.recycle_pending();

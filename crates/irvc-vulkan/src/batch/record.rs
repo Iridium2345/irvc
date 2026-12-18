@@ -14,11 +14,48 @@ impl VkCtx {
             self.flush()?;
         }
         self.ensure_batch()?;
-        let set = self.write_descriptors(d, out_bufs)?;
-        self.bind_and_dispatch(pipeline, set, d);
+        let mut handles = [self.dev.dummy.buffer; 6];
+        let set = self.write_descriptors(d, out_bufs, &mut handles)?;
+        let reads: Vec<vk::Buffer> = handles[2..]
+            .iter()
+            .copied()
+            .filter(|b| *b != self.dev.dummy.buffer)
+            .collect();
+        let need_barrier = self.hazard(&reads, out_bufs);
+        self.bind_and_dispatch(pipeline, set, d, need_barrier);
+        self.note_accesses(&reads, out_bufs, need_barrier);
         self.batch_dispatches += 1;
         SharedStats::bump(&self.dev.stats.dispatches);
         Ok(())
+    }
+
+    /// Whether the next dispatch needs a barrier before it: a write that some
+    /// not-yet-fenced dispatch reads or writes, or a read of a buffer some
+    /// not-yet-fenced dispatch wrote.
+    fn hazard(&self, reads: &[vk::Buffer], writes: &[vk::Buffer]) -> bool {
+        let hits = |set: &[vk::Buffer], bufs: &[vk::Buffer]| bufs.iter().any(|b| set.contains(b));
+        hits(&self.pending_writes, reads)
+            || hits(&self.pending_writes, writes)
+            || hits(&self.pending_reads, writes)
+    }
+
+    /// Record this dispatch's accesses as pending, clearing the pending sets
+    /// when a barrier just fenced them.
+    fn note_accesses(&mut self, reads: &[vk::Buffer], writes: &[vk::Buffer], fenced: bool) {
+        if fenced {
+            self.pending_reads.clear();
+            self.pending_writes.clear();
+        }
+        for b in reads {
+            if !self.pending_reads.contains(b) {
+                self.pending_reads.push(*b);
+            }
+        }
+        for b in writes {
+            if !self.pending_writes.contains(b) {
+                self.pending_writes.push(*b);
+            }
+        }
     }
 
     /// Bind the output and input buffers to a fresh descriptor set.
@@ -26,8 +63,8 @@ impl VkCtx {
         &mut self,
         d: &Dispatch<'_>,
         out_bufs: &[vk::Buffer],
+        handles: &mut [vk::Buffer; 6],
     ) -> Result<vk::DescriptorSet> {
-        let mut handles = [self.dev.dummy.buffer; 6];
         handles[0] = out_bufs[0];
         if let Some(o) = out_bufs.get(1) {
             handles[1] = *o;
@@ -60,20 +97,22 @@ impl VkCtx {
         Ok(set)
     }
 
-    /// Insert the inter-dispatch barrier, bind pipeline and descriptor set,
-    /// push the parameters and record the dispatch.
+    /// Insert the inter-dispatch barrier when `need_barrier` is set, bind the
+    /// pipeline and descriptor set, push the parameters and record the
+    /// dispatch.
     fn bind_and_dispatch(
         &mut self,
         pipeline: vk::Pipeline,
         set: vk::DescriptorSet,
         d: &Dispatch<'_>,
+        need_barrier: bool,
     ) {
         let mut params = [0u32; PUSH_WORDS];
         params[..d.params.len()].copy_from_slice(d.params);
         let bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, params.len() * 4) };
         unsafe {
-            if self.batch_dispatches > 0 {
+            if need_barrier {
                 let mb = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);

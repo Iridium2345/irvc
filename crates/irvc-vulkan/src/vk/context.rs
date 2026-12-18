@@ -56,5 +56,7 @@ pub(super) fn create_ctx(
         batch_dispatches: 0,
         sets_used: 0,
         batch_limit: BATCH_INITIAL_DISPATCHES,
+        pending_reads: Vec::new(),
+        pending_writes: Vec::new(),
     })
 }

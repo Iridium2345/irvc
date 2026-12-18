@@ -7,12 +7,12 @@
 - 工作区 `Iridium-RVC-v2/`（Rust edition 2024）已落地离线变声管线：三张模型图（ContentVec / RMVPE / Generator）由自有 ONNX wire 解析器读取 `.onnx` 权重，在自有图执行器上与 `CpuBackend`（AVX-512/AVX2/标量内核）和 `VulkanBackend`（原生 Vulkan compute，ash 0.38，SPIR-V 由 glslc 构建期编译）两种计算后端上执行。
 - 离线转换质量已过 B1：`cpu` 全链 `max_abs_diff=0.009444`、`SNR=35.12dB`、`r=0.999846`；`hybrid`（Generator 走 Vulkan，其余 CPU）`max_abs_diff=0.009626`、`SNR=35.07dB`、`r=0.999845`；`vulkan`（三阶段全 Vulkan）`max_abs_diff=0.009446`、`SNR=35.09dB`、`r=0.999845`；阶段一致性 ContentVec `mad=0.000147`、Generator `mad=0.005758`、RMVPE `pitchf` `max_abs_diff=0.111420Hz`（相对 0.1% 容差内）/`SNR=92.06dB`/`r=0.999183`、`pitch` 0/898 帧不一致；Faiss 索引混合 `mad=0.000001`；`rnd` 与 numpy 逐位一致；`cpu` 两次运行 0 样本差异（确定性）。
 - 性能（本轮实测，`taskset -c 0-11`，release）：
-  - `bench --scenario realtime`（0.33 s 窗：ContentVec 5280 样本、RMVPE T=64、Generator T=34，`taskset -c 0-11`，release，末次实测）：阶段口径 `cpu` `hop_ms=186.7`（≤200，通过）、`hybrid` `hop_ms=107.8`（≤90，超）、`vulkan` `hop_ms=154.6`（≤90，超）；跨 hop 流水线口径 `cpu` `pipe_hop_ms=151.2`（≤180，通过）、`hybrid` `pipe_hop_ms=93.2`（≤50，超）、`vulkan` `pipe_hop_ms=194.0`（≤50，超）。
+  - `bench --scenario realtime`（0.33 s 窗：ContentVec 5280 样本、RMVPE T=64、Generator T=34，`taskset -c 0-11`，release，末次实测）：阶段口径 `cpu` `hop_ms=199.1`（≤200，通过）、`hybrid` `hop_ms=105.7`（≤90，超）、`vulkan` `hop_ms=151.6`（≤90，超）；跨 hop 流水线口径 `cpu` `pipe_hop_ms=140.7`（≤180，通过）、`hybrid` `pipe_hop_ms=87.4`（≤50，超）、`vulkan` `pipe_hop_ms=178.9`（≤50，超）。
   - `bench` 阶段（contentvec 5280 样本；rmvpe T=64；generator T=34，末次实测）：cpu contentvec 40.8 ms、rmvpe 51.1 ms、generator 135.6 ms；hybrid contentvec 45.8 ms、rmvpe 50.9 ms（cpu）、generator 56.9 ms（vulkan）；vulkan contentvec 97.4 ms、rmvpe 76.8 ms、generator 57.2 ms。
   - 跨 hop 流水线：`HopPipeline::run` 把 hop k 的 generator 与 hop k+1 的 front（ContentVec+RMVPE+index+protect+rnd）重叠调度；`bench --scenario realtime` 输出 `pipeline ... pipe_hop_ms=… budget_ms=… pipe_rtf=… pipe_gate=…`。
   - Vulkan 宿主边界搬运计数（单次运行，warm）：contentvec 5280 样本 uploads 2 / downloads 2（feed + [1,16,768] 上传；[1,16] mask 链 + 输出下载）；rmvpe T=64 uploads 1 / downloads 1；generator T=34 uploads 9 / downloads 1。仍剩的宿主节点：generator `RandomNormalLike`（宿主 RNG，输出上传）与 `ConstantOfShape`（float32 输出供宿主 Where 链）；设备路径新增 `BatchNormalization`、`Equal`/`Less`/`Greater`、`Where`、`CumSum`（与宿主逐位一致）。
   - 已试且不成立的方向：同图 CPU/GPU 双设备数据并行切分（一次 1-D Conv 按输出通道 70/30 切给 GPU、CPU，测 T=34/170/340：65.1/181.0/335.4 ms → 89.3/296.1/561.2 ms，数值一致 mad=0 但全为负收益）；Vulkan conv 共享分块 vec4 重写（T=340 GFLOP/s 472→444/269，已回退）。
-  - 剩余热点：`cpu` 侧 rmvpe Conv（124 个 conv 中 31 个 512→512 约 13.5 ms，其余小通道形状 63–167 GF/s）、contentvec MatMul、generator CPU；Vulkan 侧 generator GPU 约 520–584 GFLOP/s（峰值 3.7 TFLOP/s）。
+  - 剩余热点：`cpu` 侧 rmvpe Conv（124 个 conv 中 31 个 512→512 约 13.5 ms，其余小通道形状 63–167 GF/s）、contentvec MatMul（85 次约 24.8 ms，权重带宽受限）、generator CPU；Vulkan 侧 generator 一轮 55 ms 中设备计算约 3 ms，其余是 718 次 dispatch 的固定开销，阶段 GFLOP/s 约 520–585（峰值 3.7 TFLOP/s）。
 - 质量：离线全链 B1 与阶段一致性数值未变（本批未改阈值与模型结构）；cpu 确定性 0 样本差异。
 
 ## 接口
@@ -38,13 +38,13 @@
 
 - 选 Rust；不引入 ONNX Runtime / wgpu / IREE / OpenVINO；自有 ONNX protobuf 解析、图执行与 CPU/Vulkan 内核。
 - 重计算算子（Conv/ConvTranspose/MatMul/Gemm/LayerNorm/Softmax/InstanceNorm/AveragePool/GRU/Unary/Binary/Reduce/Resize，以及 F32 且 rank ≤ 6、元素数 > 0 时的 Equal/Less/Greater/Where/CumSum/BatchNormalization）与数据搬运算子（Pad 的 constant 模式、Slice、Transpose、Concat、Gather、Split）按节点路由到所选后端；数据搬运算子在 F32 数据、rank ≤ 6、输出元素数 > 0 且参数可在宿主取得时在设备执行（结果与宿主实现逐位一致），否则仍在宿主执行；`ReduceMean`/`ReduceSum` 只接设备输入，宿主产出的常量链留在宿主。形状/元数据算子（Shape/Reshape/Unsqueeze/Squeeze 走视图；Cast/Expand/ConstantOfShape/ScatterND/Range/Random 等）在宿主执行，`Cast`（to=F32）与 `RandomNormalLike` 只读形状或走视图。后端实现 `DeviceExec` 时，图执行器把重计算算子的输入/输出留在设备上（图输入每 run 上传、权重跨 run 缓存、图输出一次性下载），宿主算子边界按需显式下载/上传；无 `DeviceExec` 的后端（`CpuBackend`）保持宿主张量路径。
-- Vulkan 设备缓冲选 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` 内存类型（实测读回 16-20 GB/s，未缓存型仅 0.2 GB/s），着色器参数用 push constant（≤32 个 u32），同一批内多次派发共享一个命令缓冲并插入 shader-write 屏障，宿主访问点（下载/上传/批满）刷新等待栅栏。每批的派发上限由 `adapt_limit` 按上一批实测提交耗时自适应（预算 250 ms；超预算减半、远低于预算加倍、下限 8、上限 `MAX_SETS`=1024），使单次队列提交的运行时间远低于驱动看门狗（实测单批超过 ~2 s 会触发 radv context lost）。执行上下文数取所选 compute 队列家族的队列数（上限 4）；持有张量句柄的 slot 在共享槽表里，任何上下文的队列都能使用同一缓冲。
+- Vulkan 设备缓冲选 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` 内存类型（实测读回 16-20 GB/s，未缓存型仅 0.2 GB/s），着色器参数用 push constant（≤32 个 u32），同一批内多次派发共享一个命令缓冲；每个派发只在它与未加栅栏的先前派发共享缓冲区（读被写、写被读、写被写）时插入一次 shader-write 屏障，宿主访问点（下载/上传/批满）刷新等待栅栏。每批的派发上限由 `adapt_limit` 按上一批实测提交耗时自适应（预算 250 ms；超预算减半、远低于预算加倍、下限 8、上限 `MAX_SETS`=1024），使单次队列提交的运行时间远低于驱动看门狗（实测单批超过 ~2 s 会触发 radv context lost）。执行上下文数取所选 compute 队列家族的队列数（上限 4）；持有张量句柄的 slot 在共享槽表里，任何上下文的队列都能使用同一缓冲。
 - `Graph::run` 每次运行重置图内 RNG 状态，保证重复运行确定性。
 - 目标设备：AMD Ryzen AI 9 HX 370（AVX-512）+ Radeon 890M（Vulkan RADV）。
 
 ## 未决
 
-- 实时性能门禁（`bench --scenario realtime`，预算每 hop）：阶段口径 `cpu` 186.7（≤200，通过）、`hybrid` 107.8（≤90，超）、`vulkan` 154.6（≤90，超）；跨 hop 流水线口径 `cpu` 151.2（≤180，通过）、`hybrid` 93.2（≤50，超）、`vulkan` 194.0（≤50，超）。可继续：cpu rmvpe Conv（小通道形状 63–167 GF/s，同形状 matmul 可达 ~188 GF/s）与权重流式带宽；生成器 GPU 效率（~534–584 GFLOP/s）；Vulkan 前端 contentvec/rmvpe 走 vulkan 时 front 97.4 ms；`RandomNormalLike` 输出上传。
+- 实时性能门禁（`bench --scenario realtime`，预算每 hop）：阶段口径 `cpu` 199.1（≤200，通过）、`hybrid` 105.7（≤90，超）、`vulkan` 151.6（≤90，超）；跨 hop 流水线口径 `cpu` 140.7（≤180，通过）、`hybrid` 87.4（≤50，超）、`vulkan` 178.9（≤50，超）。可继续：CPU 前端并发效率（单独 contentvec 44 ms + rmvpe 52 ms，同一 12 线程池并发实测 75–78 ms；单核实测 contentvec 98.5 ms、rmvpe 82.1 ms，12 核仅 2.3×/1.6×）；Vulkan generator 每轮 718 次 dispatch、718 个 compute 阶段中有 598 个与前一派发共享缓冲区（实测约 30 µs/屏障 + 约 45 µs/dispatch 固定开销，T=34 时实际 GPU 计算仅约 3 ms），可走元素算子融合减少 dispatch（相邻逐元素链 96 对：Add→Add 25、Mul→Add 17、Add→Mul 16、Mul→Sub 12）；Vulkan 前端 contentvec/rmvpe 走 vulkan 时 front 95.4 ms。
 - `Tensor` 的 `Reshape`/`Unsqueeze`/`Squeeze` 仍复制数据（contentvec Reshape ~0.8ms）；消除需共享存储视图，属架构级改动。
 - 实时链路（里程碑 2）尚未开始；`HopPipeline::run` 为其调度骨架。
 - 同图内 CPU/GPU 数据并行切分实测为负收益（见上），不启用。

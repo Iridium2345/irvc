@@ -114,6 +114,11 @@ pub struct VkCtx {
     /// Dispatch count at which the open batch is submitted; adapted from
     /// measured batch times by [`adapt_limit`].
     pub(crate) batch_limit: u32,
+    /// Buffers read and written by dispatches since the last barrier: a new
+    /// dispatch conflicts when it reads a pending write or writes a pending
+    /// read/write, and only then is a barrier recorded.
+    pub(crate) pending_reads: Vec<vk::Buffer>,
+    pub(crate) pending_writes: Vec<vk::Buffer>,
 }
 
 unsafe impl Send for VkCtx {}
