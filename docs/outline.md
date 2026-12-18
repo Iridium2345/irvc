@@ -55,4 +55,5 @@
     5. 逐元素链未融合（generator 130 对、rmvpe 57 对）。
     6. `Tensor` 的 `Reshape`/`Unsqueeze`/`Squeeze` 仍复制数据（contentvec Reshape ~0.8 ms）；消除需共享存储视图，属架构级改动。
 - 已试且不成立的方向（均经 A/B 实测后回退，不重做）：同图 CPU/GPU 数据并行切分；原子游标线程池（contentvec 36.9 → 111 ms）；前端两阶段顺序执行（流水线 hop 85.7 → 116.2 ms）；直接 3×3 卷积（无差异）；线程数调优（流水线 hop 不降）；线程池 lane 分区（并发 65.7 → 64.4 ms，`pipe_hop_ms` 83.0 → 86.5）；worker 数改为 `threads()-1`（无差异）；matmul 列带加宽（无差异）。
+- 真实长音频下 `vulkan` 后端失败：`../real-test.wav`（16.59 s / 48 kHz，padding 后 40 kHz 903600 样本 → 16 kHz 361440 → ContentVec 序列 1129 → Generator T=2258）触发 radv `The CS has been cancelled because the context is lost. This context is guilty of a hard recovery.`，进程失败且不写输出文件；同一输入 `hybrid`（rtf 0.33–0.36）与 `cpu`（rtf 0.73）均正常且两者输出一致（mad=0.002003、SNR=60.13、r=1.000000）；失败后 GPU 自动恢复，`hybrid` golden 复跑 mad=0.009626 正常。已测过的长输入（golden 夹具、144000 样本 → 449 帧）在 `BATCH_DISPATCHES`=64 下通过，T=2258 超出该实测范围。
 - 实时链路（里程碑 2）尚未开始；`HopPipeline::run` 为其调度骨架。
