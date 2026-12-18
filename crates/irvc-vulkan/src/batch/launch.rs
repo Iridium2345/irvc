@@ -85,11 +85,17 @@ impl VkCtx {
             .collect())
     }
 
-    /// Record one compute dispatch that writes into an already allocated output
-    /// tensor (multi-dispatch ops such as Concat).
-    pub fn launch_into(&mut self, out: &DevTensor, d: &Dispatch<'_>) -> Result<()> {
+    /// Record one compute dispatch that writes into already allocated output
+    /// tensors (multi-dispatch ops such as Concat and the chained GRU chunks).
+    pub fn launch_into(&mut self, outs: &[&DevTensor], d: &Dispatch<'_>) -> Result<()> {
+        if outs.is_empty() || outs.len() > 2 {
+            return Err(Error::backend("dispatch expects 1 or 2 output tensors"));
+        }
         self.validate_dispatch(d)?;
-        let buf = self.slot(out)?.buf.buffer;
-        self.record(d, &[buf])
+        let mut out_bufs = Vec::with_capacity(outs.len());
+        for out in outs {
+            out_bufs.push(self.slot(out)?.buf.buffer);
+        }
+        self.record(d, &out_bufs)
     }
 }

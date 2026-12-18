@@ -17,6 +17,10 @@ struct FrontOutput {
     f0_ms: f64,
 }
 
+/// Result and wall time of each front stage: ContentVec features, then RMVPE
+/// `(pitch, pitchf)`.
+type FrontStages = ((Result<Vec<f32>>, f64), (Result<(Vec<i64>, Vec<f32>)>, f64));
+
 impl OfflinePipeline {
     /// Convert mono float samples at `input_sr` through the full offline chain.
     pub fn convert(
@@ -74,7 +78,29 @@ impl OfflinePipeline {
         backends: &StageBackends<'_>,
         sr: u32,
     ) -> Result<FrontOutput> {
-        let (feats_res, f0_res) = std::thread::scope(|s| {
+        let ((feats, features_ms), (f0, f0_ms)) = if backends.front_parallel() {
+            self.front_concurrent(wav_main, backends, sr)
+        } else {
+            self.front_sequential(wav_main, backends, sr)
+        };
+        let feats_raw = feats?;
+        let (pitch, pitchf) = f0?;
+        Ok(FrontOutput {
+            feats_raw,
+            features_ms,
+            pitch,
+            pitchf,
+            f0_ms,
+        })
+    }
+
+    fn front_concurrent(
+        &self,
+        wav_main: &[f32],
+        backends: &StageBackends<'_>,
+        sr: u32,
+    ) -> FrontStages {
+        std::thread::scope(|s| {
             let f = s.spawn(|| {
                 let t = Instant::now();
                 let r = self.run_features(wav_main, backends.features, sr, PAD_SECONDS);
@@ -85,18 +111,22 @@ impl OfflinePipeline {
             let f0_ms = ms_since(t);
             let (feats, features_ms) = f.join().expect("features stage thread panicked");
             ((feats, features_ms), (f0, f0_ms))
-        });
-        let (feats_raw, features_ms) = feats_res;
-        let feats_raw = feats_raw?;
-        let (f0_out, f0_ms) = f0_res;
-        let (pitch, pitchf) = f0_out?;
-        Ok(FrontOutput {
-            feats_raw,
-            features_ms,
-            pitch,
-            pitchf,
-            f0_ms,
         })
+    }
+
+    fn front_sequential(
+        &self,
+        wav_main: &[f32],
+        backends: &StageBackends<'_>,
+        sr: u32,
+    ) -> FrontStages {
+        let t = Instant::now();
+        let feats = self.run_features(wav_main, backends.features, sr, PAD_SECONDS);
+        let features_ms = ms_since(t);
+        let t = Instant::now();
+        let f0 = self.run_f0(wav_main, backends.f0, sr, PAD_SECONDS);
+        let f0_ms = ms_since(t);
+        ((feats, features_ms), (f0, f0_ms))
     }
 
     pub(super) fn apply_index(&self, feats: &mut [f32], t_len: usize) -> Result<f64> {

@@ -7,4 +7,6 @@ mod gemm;
 mod gru;
 
 pub(crate) use gemm::{gemm_op, matmul_op};
+#[cfg(test)]
+pub(crate) use gru::{GRU_DISPATCH_WORK, gru_chunk_steps};
 pub(crate) use gru::{GruInputs, gru_op};

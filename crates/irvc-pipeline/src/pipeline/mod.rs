@@ -22,6 +22,42 @@ pub struct StageBackends<'a> {
     pub generator: &'a dyn irvc_backend::Backend,
 }
 
+impl StageBackends<'_> {
+    /// Whether the two front stages (ContentVec and RMVPE) may run
+    /// concurrently on their backends.
+    ///
+    /// Both stages on Vulkan would submit to two queues of one device: the
+    /// driver time-slices them, stretching how long an in-flight batch stays
+    /// in the queue and risking the device watchdog. Those two stages run one
+    /// after the other; CPU stages on the thread pool, and stages on different
+    /// devices, keep running concurrently.
+    pub(super) fn front_parallel(&self) -> bool {
+        front_parallel(self.features.kind(), self.f0.kind())
+    }
+}
+
+/// Rule behind [`StageBackends::front_parallel`].
+pub(super) fn front_parallel(
+    features: irvc_backend::BackendKind,
+    f0: irvc_backend::BackendKind,
+) -> bool {
+    !(features == irvc_backend::BackendKind::Vulkan && f0 == irvc_backend::BackendKind::Vulkan)
+}
+
+#[cfg(test)]
+mod front_parallel_tests {
+    use super::front_parallel;
+    use irvc_backend::BackendKind::{Cpu, Vulkan};
+
+    #[test]
+    fn vulkan_front_stages_do_not_run_concurrently() {
+        assert!(!front_parallel(Vulkan, Vulkan));
+        assert!(front_parallel(Cpu, Cpu));
+        assert!(front_parallel(Cpu, Vulkan));
+        assert!(front_parallel(Vulkan, Cpu));
+    }
+}
+
 /// Timing summary of one offline conversion.
 #[derive(Debug, Clone, Default)]
 pub struct ConvertMetrics {

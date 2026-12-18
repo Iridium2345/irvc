@@ -65,7 +65,7 @@ fn record_copies(
                 to_u32(offset * inner)?,
             ];
             ctx.launch_into(
-                out,
+                &[out],
                 &Dispatch {
                     shader: Shader::Copy,
                     groups: grid1(n)?,

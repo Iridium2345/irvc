@@ -23,6 +23,9 @@ void main() {
     uint dirs = p[4];
     uint lbr = p[5];
     uint reverse_only = p[6];
+    uint start_step = p[7];
+    uint step_count = p[8];
+    uint write_yh = p[9];
     uint dir = wg / batch;
     uint bi = wg % batch;
     bool rev = reverse_only != 0u || (dirs == 2u && dir == 1u);
@@ -31,11 +34,18 @@ void main() {
     uint rbase = dir * h3 * hidden;
     uint bbase = dir * 6u * hidden;
     if (lid < hidden) {
-        hsh[lid] = 0.0;
+        float h0 = 0.0;
+        if (start_step > 0u) {
+            uint prev_t = rev ? (seq - start_step) : (start_step - 1u);
+            uint prev_off = ((prev_t * dirs + dir) * batch + bi) * hidden + lid;
+            h0 = y[prev_off];
+        }
+        hsh[lid] = h0;
         rsh[lid] = 0.0;
     }
     barrier();
-    for (uint step = 0u; step < seq; ++step) {
+    for (uint i = 0u; i < step_count; ++i) {
+        uint step = start_step + i;
         uint t = rev ? (seq - 1u - step) : step;
         float z = 0.0;
         float xn = 0.0;
@@ -87,7 +97,7 @@ void main() {
         }
         barrier();
     }
-    if (lid < hidden) {
+    if (lid < hidden && write_yh != 0u) {
         yh[(dir * batch + bi) * hidden + lid] = hsh[lid];
     }
 }

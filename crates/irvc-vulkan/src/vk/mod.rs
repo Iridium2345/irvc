@@ -62,14 +62,14 @@ pub(crate) const MAX_SETS: u32 = 1024;
 
 /// Dispatches recorded into one batch before it is submitted.
 ///
-/// The bound is a dispatch count, not a time budget: recording cannot know a
-/// dispatch's GPU cost, and the cost of consecutive dispatches within one run
-/// differs by more than an order of magnitude (measured on the generator at
-/// T=898: 448 leading dispatches took 57 ms, the 270 trailing ones took
-/// 775 ms). A fixed small cap bounds the worst batch instead of chasing the
-/// mix: 64 dispatches at the heaviest measured per-dispatch cost (~2.9 ms) is
-/// under 200 ms, an order of magnitude below the driver watchdog that resets
-/// the device and loses the context.
+/// This count bounds batches of ordinary shaders only: their per-dispatch GPU
+/// cost is set by the grid (measured on the target GPU: heaviest non-GRU
+/// dispatch 190 ms on contentvec T=1129, so a full 64-dispatch batch stays
+/// under ~0.94 s, inside the ~2 s driver watchdog that resets the device and
+/// loses the context). A shader whose GPU time is set by a loop over data
+/// instead of the grid — the GRU recurrence — is bounded by construction and
+/// submitted in its own batch (`ops_net::gru`), never inside a 64-dispatch
+/// batch.
 pub(crate) const BATCH_DISPATCHES: u32 = 64;
 
 /// Upper bound on execution contexts, whatever the queue family provides.

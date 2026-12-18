@@ -1,10 +1,11 @@
 //! Cross-hop streaming pipeline: hop k+1 front-end overlaps hop k generator.
 //!
-//! A hop window is processed independently: the front stage (ContentVec +
-//! RMVPE concurrently, then index blend, protect and noise draw) feeds the
-//! generator. The front stage for hop k+1 runs on a worker thread while the
-//! generator for hop k runs on the calling thread; a bounded queue of depth 2
-//! lets the front run one hop ahead.
+//! A hop window is processed independently: the front stage (ContentVec and
+//! RMVPE — concurrently unless both stages share the Vulkan device, see
+//! [`StageBackends::front_parallel`] — then index blend, protect and noise
+//! draw) feeds the generator. The front stage for hop k+1 runs on a worker
+//! thread while the generator for hop k runs on the calling thread; a bounded
+//! queue of depth 2 lets the front run one hop ahead.
 
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
@@ -109,15 +110,7 @@ impl<'a> HopPipeline<'a> {
         } else {
             resample::resample(window, input_sr, sr)?
         };
-        let (feats_res, f0_res) = thread::scope(|s| {
-            let f = s.spawn(|| pipe.run_features(&wav_main, backends.features, sr, 0));
-            let f0 = pipe.run_f0(&wav_main, backends.f0, sr, 0);
-            let feats = match f.join() {
-                Ok(r) => r,
-                Err(_) => Err(Error::inference("hop features stage thread panicked")),
-            };
-            (feats, f0)
-        });
+        let (feats_res, f0_res) = front_stages(pipe, backends, &wav_main, sr);
         let mut feats = feats_res?;
         let (mut pitch, mut pitchf) = f0_res?;
         let dim = pipe.meta.feature_dim;
@@ -154,6 +147,34 @@ impl<'a> HopPipeline<'a> {
         };
         self.pipe.run_generator(backends.generator, &inputs)
     }
+}
+
+/// ContentVec features and RMVPE `(pitch, pitchf)` results of one hop.
+type HopFront = (Result<Vec<f32>>, Result<(Vec<i64>, Vec<f32>)>);
+
+/// Run the ContentVec and RMVPE front stages for one hop window: concurrently
+/// when [`StageBackends::front_parallel`] allows it, otherwise sequentially on
+/// this thread.
+fn front_stages(
+    pipe: &OfflinePipeline,
+    backends: &StageBackends<'_>,
+    wav_main: &[f32],
+    sr: u32,
+) -> HopFront {
+    if !backends.front_parallel() {
+        let feats = pipe.run_features(wav_main, backends.features, sr, 0);
+        let f0 = pipe.run_f0(wav_main, backends.f0, sr, 0);
+        return (feats, f0);
+    }
+    thread::scope(|s| {
+        let f = s.spawn(|| pipe.run_features(wav_main, backends.features, sr, 0));
+        let f0 = pipe.run_f0(wav_main, backends.f0, sr, 0);
+        let feats = match f.join() {
+            Ok(r) => r,
+            Err(_) => Err(Error::inference("hop features stage thread panicked")),
+        };
+        (feats, f0)
+    })
 }
 
 fn front_loop(
