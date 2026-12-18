@@ -40,6 +40,8 @@ pub struct OpTiming {
     pub ms: f64,
 }
 
+pub use device::SmallCache;
+
 /// Loaded ONNX graph plus initializer weights.
 pub struct Graph {
     pub name: String,
@@ -50,6 +52,7 @@ pub struct Graph {
     rng_seed: u64,
     rng: Mutex<Rng>,
     weights: Mutex<HashMap<(u64, String), DevTensor>>,
+    small: Mutex<SmallCache>,
 }
 
 impl Graph {
@@ -88,6 +91,7 @@ impl Graph {
             rng_seed,
             rng: Mutex::new(Rng::new(rng_seed)),
             weights: Mutex::new(HashMap::new()),
+            small: Mutex::new(HashMap::new()),
         })
     }
 

@@ -5,25 +5,59 @@ use irvc_core::{Error, Result, Tensor};
 
 use super::{Src, Val};
 
+/// Drop device-cached handles that belong to another device context.
+pub(crate) fn prune_caches(
+    weights: &mut HashMap<(u64, String), DevTensor>,
+    small: &mut super::SmallCache,
+    dev: &dyn DeviceExec,
+) {
+    let owner = dev.device_id();
+    weights.retain(|(o, _), _| *o == owner);
+    let stale: Vec<(u64, String)> = small.keys().filter(|(o, _)| *o != owner).cloned().collect();
+    for k in stale {
+        if let Some((_, t)) = small.remove(&k) {
+            dev.release(t);
+        }
+    }
+}
+
 /// Per-run device state: persistent weight handles plus uploads of host values
 /// consumed by device nodes (released at the end of the run).
+///
+/// Host-computed small constants (scalar shape arithmetic, per-head vectors)
+/// are cached across runs by value: a re-upload happens only when the bits
+/// change. Larger host values stay per-run temps.
 pub(crate) struct DevCtx<'a> {
     pub(crate) dev: &'a dyn DeviceExec,
     pub(crate) owner: u64,
     pub(crate) weights: &'a mut HashMap<(u64, String), DevTensor>,
+    pub(crate) small: &'a mut super::SmallCache,
     pub(crate) temps: HashMap<String, DevTensor>,
+}
+
+/// Element cap for the value-addressed small-constant cache.
+const SMALL_MAX: usize = 4096;
+
+fn small_bits(t: &Tensor) -> Option<Vec<u32>> {
+    if t.numel() > SMALL_MAX {
+        return None;
+    }
+    let v = t.as_f32().ok()?;
+    Some(v.iter().map(|x| x.to_bits()).collect())
 }
 
 impl<'a> DevCtx<'a> {
     pub(crate) fn new(
         dev: &'a dyn DeviceExec,
         weights: &'a mut HashMap<(u64, String), DevTensor>,
+        small: &'a mut super::SmallCache,
     ) -> Self {
         let owner = dev.device_id();
         Self {
             dev,
             owner,
             weights,
+            small,
             temps: HashMap::new(),
         }
     }
@@ -32,7 +66,28 @@ impl<'a> DevCtx<'a> {
         if self.temps.contains_key(name) {
             return Ok(());
         }
+        let key = (self.owner, name.to_string());
+        if let Some(bits) = small_bits(t)
+            && let Some((cached, d)) = self.small.get(&key)
+            && *cached == bits
+        {
+            let shape = d.shape.clone();
+            let h = self.dev.view(d, shape)?;
+            self.temps.insert(name.to_string(), h);
+            return Ok(());
+        }
         let d = self.dev.upload(t)?;
+        if let Some(bits) = small_bits(t) {
+            if let Some((_, old)) = self.small.insert(key.clone(), (bits, d)) {
+                self.dev.release(old);
+            }
+            let (cached, d) = self.small.get(&key).expect("just inserted");
+            let _ = cached;
+            let shape = d.shape.clone();
+            let h = self.dev.view(d, shape)?;
+            self.temps.insert(name.to_string(), h);
+            return Ok(());
+        }
         self.temps.insert(name.to_string(), d);
         Ok(())
     }

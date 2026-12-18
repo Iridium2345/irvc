@@ -74,14 +74,17 @@ impl Graph {
             .weights
             .lock()
             .map_err(|_| Error::inference("graph weight cache mutex poisoned"))?;
+        let mut small = self
+            .small
+            .lock()
+            .map_err(|_| Error::inference("graph small-const cache mutex poisoned"))?;
         if let Some(d) = dev {
-            let owner = d.device_id();
-            weights.retain(|(o, _), _| *o == owner);
+            crate::device::prune_caches(&mut weights, &mut small, d);
         }
         let outcome = {
             let mut run = Run {
                 env: &mut env,
-                dc: dev.map(|d| DevCtx::new(d, &mut weights)),
+                dc: dev.map(|d| DevCtx::new(d, &mut weights, &mut small)),
                 rng: &mut rng,
             };
             let outcome = self.run_nodes(&cfg, &mut run, &mut timings);
@@ -92,6 +95,7 @@ impl Graph {
         };
         let collected = self.finish_run(&cfg, outcome, &mut env, dev);
         drop(weights);
+        drop(small);
         collected
     }
 

@@ -12,9 +12,12 @@ mod ops;
 mod select;
 mod value;
 
-pub(crate) use ctx::DevCtx;
+pub(crate) use ctx::{DevCtx, prune_caches};
 pub(crate) use kernel::exec_dev;
 pub(crate) use value::{Src, Val};
+
+/// Cache of host-computed small constants: `(owner, name) -> (f32 bits, handle)`.
+pub type SmallCache = std::collections::HashMap<(u64, String), (Vec<u32>, irvc_backend::DevTensor)>;
 
 use irvc_core::DType;
 
@@ -57,11 +60,16 @@ pub(crate) fn can_run_dev(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> bool {
     if opspec::binary_from_name(op).is_some() {
         return is_f32(at(0)) && is_f32(at(1));
     }
+    // Reduce ops take device inputs only: a host-produced input (shape-derived
+    // constant chain) stays on the host path, avoiding an upload and re-download.
+    if matches!(op, "ReduceMean" | "ReduceSum") {
+        return is_dev(at(0));
+    }
     match op {
         "Identity" | "Shape" => is_dev(at(0)),
         "Cast" => is_dev(at(0)) && ctx.attrs.int("to") == Some(1),
         "Reshape" | "Unsqueeze" | "Squeeze" => is_dev(at(0)),
-        "ReduceMean" | "ReduceSum" | "Softmax" | "AveragePool" => is_f32(at(0)),
+        "Softmax" | "AveragePool" => is_f32(at(0)),
         "Resize" => {
             is_f32(at(0))
                 && at(3).is_none_or(|s| s.is_none())
