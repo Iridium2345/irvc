@@ -7,13 +7,21 @@
 
 mod pool;
 
+use std::sync::OnceLock;
 use std::thread;
 
+static THREADS: OnceLock<usize> = OnceLock::new();
+
 /// Worker thread count available to the CPU backend.
+///
+/// Cached after the first call: the query costs ~13 us on this host and every
+/// `par_rows`/`par_parts` submission pays it.
 pub fn threads() -> usize {
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    *THREADS.get_or_init(|| {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
 }
 
 /// Row-block size that spreads `rows` rows across the worker threads, in

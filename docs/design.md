@@ -43,7 +43,7 @@ WAV (tgt_sr)
 - 图优化（加载时一次性）：无。`ReduceMean`/`ReduceSum` 要求输入在设备上（宿主常量链留在宿主），`RandomNormalLike` 只读输入形状而不下载其数据；宿主常量为 0 个元素时仍返回错误。
 
 ### 性能与并行
-- CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；多线程走常驻工作线程池（`par/pool.rs`，`OnceLock` 首次使用时创建，调用方按行块提交、阻塞等完成并把任务 panic 回抛；工作线程内的嵌套切分内联执行）。`par::task_rows` 决定每任务行数。
+- CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；多线程走常驻工作线程池（`par/pool.rs`，`OnceLock` 首次使用时创建，调用方按行块提交、阻塞等完成并把任务 panic 回抛；工作线程内的嵌套切分内联执行）；线程数首次查询后缓存在 `OnceLock`（`par::threads()`）。`par::task_rows` 决定每任务行数。
 - 关键 kernel：共享微瓦片核（`kernels/`）：一次 kernel 计算 `C[r,j] += Σ_{g,t} A[r,g,t]*B[g,t,j]`，A/B 的行、组、抽头、列步长由调用方给出，输出按 8x32（AVX-512）或 4x16（AVX2）分块，标量层作为参考实现；`tile()` 校验步长跨度并把失败沿返回值上抛。另有两个行主序专用微瓦片：`kernels::wide`（AVX-512 2x128，每步读 512 B 连续 B 条带）与 `kernels::narrow`（AVX2+FMA 8x8，累加器保持在 ymm 寄存器内，`nr < 8` 走掩码尾列），各自先检查 CPU 特性再启用。
   - matmul/gemm：`gemm/product.rs` 按行块并行调用微瓦片；`gemm_transpose` 通过步长（不做整矩阵转置）；`[batch,1,k] x [k,n]` 广播单行批量折叠成一次稠密乘积，其余批量在批维并行。`product` 的分派优先 `gemm::narrow`（行主序、`n ≤ 8`、`k ≥ 64`，按 8 行块并行），其次 `gemm::skinny`（行主序、`m ≤ 56`、`n ≥ 768`、`k ≥ 512`、默认列带不足 128 列，按 128 列带与固定顺序 K 分块算部分和再按块序归约），否则走默认的行块/列带切分。
   - conv1d：`conv/conv1d.rs` 把输出列拆成整宽内部块（直接在输入上按 dil/stride 取窗，无 im2col）与边缘面板（每 (batch,group) 打包一次的 im2col 行）。
