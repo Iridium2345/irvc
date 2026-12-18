@@ -163,8 +163,13 @@ fn product_rows(p: &Product<'_>, out: &mut [f32], rows_per_task: usize) -> Resul
     Ok(())
 }
 
-/// `out = A * B`, splitting along rows when that fills the worker threads and
-/// along column bands otherwise.
+/// `out = A * B`, split the way that streams less of the operands.
+///
+/// A row split makes every task read the whole of `B` (and a column split the
+/// whole of `A`), so the two splits differ by up to a factor of the task
+/// count in DRAM traffic; the split is chosen by that traffic, with the
+/// column split preferred on a tie because its bands are handed out through
+/// the shared queue and this part has cores of unequal capability.
 pub(crate) fn product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
     if p.m == 0 || p.n == 0 {
         return Ok(());
@@ -173,11 +178,15 @@ pub(crate) fn product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
     let threads = crate::par::threads();
     let rows_per_task = task_rows(p.m, tier().mr);
     let row_tasks = p.m.div_ceil(rows_per_task);
-    if row_tasks >= threads {
-        return product_rows(p, out, rows_per_task);
-    }
     let (bands, cw) = col_band(p, threads);
     if bands <= row_tasks {
+        return product_rows(p, out, rows_per_task);
+    }
+    let b_elems = p.k as u64 * p.n as u64;
+    let a_elems = p.m as u64 * p.k as u64;
+    let row_traffic = row_tasks as u64 * b_elems;
+    let col_traffic = bands as u64 * a_elems;
+    if row_traffic < col_traffic {
         return product_rows(p, out, rows_per_task);
     }
     product_cols(p, out, bands, cw)
