@@ -18,3 +18,14 @@ post_process = false
 resample_sr = 0
 export_format = "WAV"
 sid = 0
+# Realtime streaming engine (milestone 2).
+rt_window_ms = 300
+rt_hop_ms = 100
+rt_block_ms = 50
+rt_min_hop_ms = 0
+rt_max_hop_ms = 0
+rt_vad = false
+rt_vad_threshold_low = 0.01
+rt_vad_threshold_high = 0.03
+rt_backlog_limit_ms = 3000
+rt_listen = "127.0.0.1:17600"
