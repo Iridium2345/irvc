@@ -32,6 +32,7 @@ impl Scenario {
 pub(super) struct Options {
     pub(super) model_dir: PathBuf,
     pub(super) share_dir: PathBuf,
+    pub(super) params: PathBuf,
     pub(super) backend: String,
     pub(super) scenario: Option<Scenario>,
     pub(super) window: usize,
@@ -44,6 +45,7 @@ pub(super) fn parse_options(args: &[String]) -> Result<Options> {
     let mut opts = Options {
         model_dir: default_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi"),
         share_dir: default_dir("IRVC_V2_SHARE_DIR", "../deploy/onnx-e2e"),
+        params: default_dir("IRVC_V2_PARAMS", "fixtures/golden/params.json"),
         backend: "cpu".to_string(),
         scenario: None,
         window: 16000,
@@ -64,6 +66,7 @@ fn parse_option(opts: &mut Options, args: &[String], i: &mut usize) -> Result<()
     match args[*i].as_str() {
         "--model-dir" => opts.model_dir = arg_val(args, i, "--model-dir")?.into(),
         "--share-dir" => opts.share_dir = arg_val(args, i, "--share-dir")?.into(),
+        "--params" => opts.params = arg_val(args, i, "--params")?.into(),
         "--backend" => opts.backend = arg_val(args, i, "--backend")?.clone(),
         "--scenario" => opts.scenario = Some(Scenario::parse(arg_val(args, i, "--scenario")?)?),
         "--window-samples" => opts.window = parse_arg(args, i, "--window-samples")?,

@@ -102,6 +102,51 @@ WAV (tgt_sr)
 | 性能门禁 | `bench` CLI 输出 + 报告数值 |
 | 核心边界：无 ONNX Runtime / 无 wgpu 依赖 | `cargo tree` 检查 + 报告 |
 
+## 性能工程（2026-12-18，四线）
+
+### 流程
+
+- **A 跨 hop 流水线**：`irvc-pipeline` 新增 `hop` 模块（`HopPipeline::run`）：输入 hop 窗口序列，内部两个工作线程——front 线程按 hop 顺序算 `feats/pitch/pitchf`（ContentVec + RMVPE 并发 + index + protect + rnd），generator 线程消费队列里 front 结果并跑 generator；队列深度 2（front 提前 1 hop）。front 阶段遇错就停下传回错误；不产出部分结果。
+- **B CPU 权重流式内核**：`irvc-cpu` 的 `product` / `conv1d` / `conv2d` 增加权重分块：权重矩阵按 K 切成 L2 能装下的块，块内一次读完、块间复用活动集；并行切分从“只按输出行”改成“按输出行×列块”，保证小 m GEMV（contentvec 的 [1,T,768] × [768,768]）能把带宽摊到所有线程。
+- **C Vulkan 批次**：`MAX_SETS` 从 64 提到足够容纳 host 边界之间全部 dispatcher 的值（描述符池按需扩容）；`bind_and_dispatch` 每派发一次全内存屏障改为仅在同批内存在依赖时插入；`BatchNormalization` 在图加载期折叠进前驱 Conv（与已有 `Conv+BN` 折叠同一路径），`Where`/`Split`/`Equal`/`CumSum`/`RandomNormalLike`/`ConstantOfShape` 下沉到设备 shader。
+- **D 同图 CPU/GPU 并行**：`irvc-graph` 的 `Graph::run` 接受可选第二后端；放置决策对重算子用估算代价（FLOP / 带宽）决定主次设备；大 Conv/MatMul 按输出通道块拆成两个子任务并行提交给 CPU 与 GPU，结果拼回同一张量。
+
+### 模块与内部数据
+
+| 路径 | 内容 |
+|---|---|
+| `irvc-pipeline/src/hop/` | `HopPipeline`、`HopResult`、front/generator 两线程调度与队列 |
+| `irvc-cli/src/bench/` | `--scenario realtime` 增加流水线口径（`pipe_hop_ms`/`pipe_rtf`/`pipe_gate`） |
+| `irvc-cpu/src/gemm/product.rs` `conv/conv1d.rs` `conv/conv2d.rs` `par/` | 权重分块、行×列并行切分 |
+| `irvc-vulkan/src/vk/mod.rs` `batch/*.rs` `ops_*.rs` | `MAX_SETS`、描述符池、屏障策略、新设备算子 |
+| `irvc-graph/src/graph_run.rs` `device/ops.rs` | 双后端放置与数据并行切分 |
+
+### 批次
+
+| 批次 | 内容 | 红测试落点 |
+|---|---|---|
+| P1=A | 跨 hop 流水线 + bench realtime 流水线口径 | `hop_pipeline` 测试：串行 vs 流水线输出 bitwise 相同；流水线 hop 墙钟 < front+generator；front 串行顺序不可跳 |
+| P2=B | CPU 权重流式内核 | `gemm_parity` / `conv_parity`（新形状：m=1..8 小批量、K 分块边界）、`elem_bench`；bench contentvec/rmvpe 耗时 |
+| P3=C | Vulkan 批次/屏障/宿主边界 | `residency` 计数断言（batches ≤ 3、host 边界数）；`dataops` 逐位 parity；generator B1 |
+| P4=D | 同图 CPU/GPU 并行 | `graph_dual_backend` 测试：单设备 vs 双设备输出在 B1 内；放置决策单测 |
+
+### 条款与红测试落点
+
+| 规格条款 | 测试 |
+|---|---|
+| 跨 hop 流水线 bitwise 一致 | `irvc-pipeline/tests/hop_pipeline.rs`（cpu 后端） |
+| 流水线 hop 墙钟 < 串行 | 同一测试 + `bench --scenario realtime` 输出 |
+| CPU 权重流式内核 parity | `irvc-cpu/tests/{gemm,conv,conv2d}_parity.rs` 新形状 |
+| Vulkan 批次 ≤ 3 / 宿主边界减少 | `irvc-vulkan/tests/residency*.rs` |
+| 同图双设备并行 B1 | `irvc-graph/tests/dual_backend.rs` + pipeline golden |
+| 性能门禁 | `bench --scenario realtime` 输出 |
+
+### 不改动的实现
+
+- `docs/spec.md` 质量阈值（B1）与 `pitchf` 容差。
+- golden fixtures。
+- `irvc-onnx` 解析器。
+
 ## 不改动的实现
 
 无（全新工作区，不迁移旧代码）。

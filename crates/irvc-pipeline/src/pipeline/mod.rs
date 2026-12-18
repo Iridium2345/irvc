@@ -1,12 +1,15 @@
 //! Offline voice-conversion pipeline: ContentVec + RMVPE + index + generator + post.
 
 mod convert;
+mod hop;
 mod load;
 mod stages;
 
 use crate::config::{ModelMeta, Params};
 use crate::index::IvfFlatIndex;
 use irvc_graph::Graph;
+
+pub use hop::{HopPipeline, HopResult};
 
 pub(super) const PAD_SECONDS: usize = 3;
 pub(super) const HUBERT_SR: u32 = 16000;

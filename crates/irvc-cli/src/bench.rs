@@ -12,9 +12,11 @@ use irvc_backend::Backend;
 use irvc_core::{Error, Result, Tensor};
 use irvc_cpu::CpuBackend;
 use irvc_graph::Graph;
+use irvc_pipeline::config::Params;
+use irvc_pipeline::pipeline::{HopPipeline, OfflinePipeline, StageBackends};
 use irvc_vulkan::VulkanBackend;
 
-use args::{Scenario, parse_options};
+use args::{Options, Scenario, parse_options};
 use count_host::Counting;
 
 fn bench_stage(
@@ -72,8 +74,62 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
     )?;
     if let Some(sc) = opts.scenario {
         report_scenario(sc, &opts.backend, cv_ms, f0_ms, gen_ms);
+        let pipe_ms = bench_pipeline(&opts, cv_b, f0_b, gen_b)?;
+        report_pipeline(sc, &opts.backend, pipe_ms);
     }
     Ok(0)
+}
+
+/// Cross-hop pipeline hop wall clock on synthetic audio windows.
+fn bench_pipeline(
+    opts: &Options,
+    cv_b: &dyn Backend,
+    f0_b: &dyn Backend,
+    gen_b: &dyn Backend,
+) -> Result<f64> {
+    let params = Params::from_file(&opts.params)?;
+    let fixtures = opts
+        .params
+        .parent()
+        .ok_or_else(|| Error::params("params path has no parent directory"))?;
+    let pipe = OfflinePipeline::load(&opts.model_dir, &opts.share_dir, fixtures, params)?;
+    let backends = StageBackends {
+        features: cv_b,
+        f0: f0_b,
+        generator: gen_b,
+    };
+    let hop = HopPipeline::new(&pipe);
+    let win: Vec<f32> = (0..opts.window)
+        .map(|k| ((k as f32) * 0.001).sin() * 0.1)
+        .collect();
+    let windows: Vec<Vec<f32>> = (0..opts.reps + 1).map(|_| win.clone()).collect();
+    let res = hop.run(&backends, 16000, &windows)?;
+    if res.done_ms.len() < 2 {
+        return Err(Error::params("pipeline bench needs at least 2 hops"));
+    }
+    // Steady-state hop: mean of completion intervals after the first hop.
+    let mut total = 0.0f64;
+    for i in 1..res.done_ms.len() {
+        total += res.done_ms[i] - res.done_ms[i - 1];
+    }
+    Ok(total / (res.done_ms.len() - 1) as f64)
+}
+
+fn report_pipeline(sc: Scenario, backend: &str, hop_ms: f64) {
+    let budget_ms = match backend {
+        "cpu" => 180.0,
+        _ => 50.0,
+    };
+    let rtf = hop_ms / sc.hop_ms;
+    let verdict = if hop_ms <= budget_ms {
+        "pass"
+    } else {
+        "over-budget"
+    };
+    println!(
+        "pipeline backend={backend} pipe_hop_ms={hop_ms:.1} budget_ms={budget_ms:.1} \
+         pipe_rtf={rtf:.3} pipe_gate={verdict}"
+    );
 }
 
 fn open_backend(name: &str) -> Result<Option<VulkanBackend>> {

@@ -77,11 +77,11 @@ impl OfflinePipeline {
         let (feats_res, f0_res) = std::thread::scope(|s| {
             let f = s.spawn(|| {
                 let t = Instant::now();
-                let r = self.run_features(wav_main, backends.features, sr);
+                let r = self.run_features(wav_main, backends.features, sr, PAD_SECONDS);
                 (r, ms_since(t))
             });
             let t = Instant::now();
-            let f0 = self.run_f0(wav_main, backends.f0, sr);
+            let f0 = self.run_f0(wav_main, backends.f0, sr, PAD_SECONDS);
             let f0_ms = ms_since(t);
             let (feats, features_ms) = f.join().expect("features stage thread panicked");
             ((feats, features_ms), (f0, f0_ms))
@@ -99,7 +99,7 @@ impl OfflinePipeline {
         })
     }
 
-    fn apply_index(&self, feats: &mut [f32], t_len: usize) -> Result<f64> {
+    pub(super) fn apply_index(&self, feats: &mut [f32], t_len: usize) -> Result<f64> {
         let t = Instant::now();
         if let Some(idx) = &self.index {
             idx.blend(feats, t_len, self.params.index_rate)?;

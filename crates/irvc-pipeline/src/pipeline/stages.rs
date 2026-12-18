@@ -6,7 +6,7 @@ use std::time::Instant;
 use irvc_backend::Backend;
 use irvc_core::{Error, Result, Tensor};
 
-use super::{F0_HOP_16K, HUBERT_SR, OfflinePipeline, PAD_SECONDS};
+use super::{F0_HOP_16K, HUBERT_SR, OfflinePipeline};
 use crate::audio;
 use crate::f0;
 use crate::mel;
@@ -28,10 +28,11 @@ impl OfflinePipeline {
         wav_main: &[f32],
         backend: &dyn Backend,
         sr: u32,
+        pad_seconds: usize,
     ) -> Result<Vec<f32>> {
         let sr_u32 = sr;
         let wav16 = resample::resample(wav_main, sr_u32, HUBERT_SR)?;
-        let pad16 = HUBERT_SR as usize * PAD_SECONDS;
+        let pad16 = HUBERT_SR as usize * pad_seconds;
         let wav16p = audio::reflect_pad(&wav16, pad16, pad16);
         let n = wav16p.len();
         let mut feeds = HashMap::new();
@@ -66,8 +67,9 @@ impl OfflinePipeline {
         wav_main: &[f32],
         backend: &dyn Backend,
         sr: u32,
+        pad_seconds: usize,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
-        let pad_main = sr as usize * PAD_SECONDS;
+        let pad_main = sr as usize * pad_seconds;
         let wav_padded = audio::reflect_pad(wav_main, pad_main, pad_main);
         let wav16 = resample::resample(&wav_padded, sr, HUBERT_SR)?;
         let (mel_buf, n_frames) = mel::log_mel(&wav16, &self.mel_basis)?;
