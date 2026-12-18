@@ -5,6 +5,7 @@ mod convert;
 mod hop;
 mod load;
 mod stages;
+mod window;
 
 use std::sync::Arc;
 

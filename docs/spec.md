@@ -58,6 +58,19 @@
 - **有界与可失效**：各类缓存条目数有上限；产物缓存与打包权重缓存超出按插入顺序淘汰，resample 相位行超出按最近最少使用淘汰；缓存失效或淘汰后重新计算，结果不变。提供清空进程内缓存的库入口（不新增 CLI 选项）。
 - **并发与行为不变**：同一份缓存对象可被多线程同时使用（既有 `Graph` 并发约定不变）；所有 golden、阶段一致性、cpu 确定性、错误语义、`convert`/`bench` 的 CLI 与输出格式不变。
 
+### 实时流式推理引擎（里程碑 2，2026-12-19 提案，已拍板）
+
+- **范围**：持续运行的实时变声引擎；与采集/播放解耦，用**双向 TCP 帧流**传音频（对端可以是 mock 服务、真实采集或合成客户端）。本轮不做音频设备 I/O。
+- **帧协议**：一条 TCP 连接双向传帧。每帧头（小端）：magic `IRVC`（4B）、版本 u16、流 id u32、序号 u32、采样率 u32、样本数 u16、保留 u16，后跟 PCM16 单声道样本（`nsamples` × 2B）。入站块按固定块长（`rt_block_ms`，默认 50 ms）推送；服务端按序回推同长度的输出块。服务端检测到丢块/乱序/对端半关闭时显式报错（不静默）。
+- **滑动窗 + 重叠保存**：输入进环形缓冲；每跳取一个窗口（`rt_window_ms`，可配），窗口前段为上下文、后段为本跳；只输出窗口**中部**（步长 `rt_hop_ms`，可配），重叠区不输出；窗长与步长均可由配置调整（`rt_window_ms`、`rt_hop_ms`，且 `hop_ms ≤ window_ms`）。步长可在 `[rt_min_hop_ms, rt_max_hop_ms]` 内动态调整（按实测每跳墙钟与延迟余量），默认不启用动态（固定 `rt_hop_ms`）。
+- **跨窗口状态**（会话级，跨 hop 保留）：`NumpyRng` 一次会话一个实例、跨 hop 连续抽样（不得每 hop 重置种子）；VAD 状态机（能量+零交叉，双阈值滞回）；`post_process` 每个子效果各自状态（reverb 梳状/全通延迟线、delay 延迟线与反馈、limiter/compressor 包络）逐块连续处理；峰值归一化增益与动态步长用 EMA/滞回逐跳平滑。窗口内重算（窗口自带 `(W-H)/2` 上下文，边界不输出）：ContentVec/RMVPE 特征、索引检索、protect、pitch 量化、`filter_radius` 中值滤波、`rms_mix_rate`、`proposed_pitch`、`clean_audio`、`highpass`、重采样。
+- **平滑**：重叠保存（每跳只输出窗口中部）；相邻跳输出块边界进行线性交叉淡化（取前一窗尾段与当前窗头段在重叠处的加权混合）；参数类（步长、VAD 判定、归一化增益）用滞回/EMA，避免逐跳抖动。
+- **生命周期**：预热（模型加载/首次 Vulkan 管线构建/线程池）在接连接前完成；持续运行直到停止信号；收到停止后处理完在途 hop 并推完剩余出站块；错误显式上抛。
+- **门禁（用户明确的最重要指标）**：
+  - **长时压测**：持续推流 1 小时（`--ignored` 长档；短档 2 min 常规回归），mock 客户端按实时速度推送。统计 **P95 端到端延迟**（入站时间戳 → 对应出站块发送）与 **分块堆积量**（环形缓冲内待处理样本/块数）；**堆积超过 3 s 音频（10 个 300 ms 分片）时直接 panic**（门禁不通过）。
+  - 延迟 P95 ≤ 500 ms；稳定运行无丢块/乱序；错误显式返回。
+  - 三组标准配置（每跳实测）：300 ms 窗 / 100 ms 步、400 ms 窗 / 200 ms 步、500 ms 窗 / 250 ms 步。
+
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `irvc-v2.toml`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
 - 阶段一致性：`feats_raw`、`feats`、`out_pre_rms` 相对 golden 满足 B1 阈值（`max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`r ≥ 0.98`）；`pitchf` 以 Hz 为单位相对误差 ≤ 0.1%；`pitch` 整数帧不允许不一致。
@@ -69,6 +82,12 @@
 ## 接口
 
 ### CLI
+```
+irvc-v2 serve [--config <toml>] [--listen <addr:port>] [--backend cpu|vulkan|hybrid|auto]
+              [--once] [--duration-ms <n>] [--model-dir <d>] [--share-dir <d>]
+```
+实时 TCP 帧流服务：监听 `--listen`（默认 `127.0.0.1:17600`），接受一条客户端连接，持续推理并回推输出帧，直到对端关闭或收到停止信号（`--duration-ms` 限定时长，`--once` 处理一条连接后退出）。预加载与预热在监听前完成。参数从 `--config`（默认 `irvc-v2.toml`）读取，窗长/步长等 `rt_*` 键可配。启动时打印 `listening <addr>`、结束时打印 `ok: frames=<n> p95_latency_ms=<f> max_backlog_ms=<f>`。
+
 ```
 irvc-v2 convert --input <wav> --output <wav>
     [--model-dir <dir>]        # 默认 ../output_model/onnx/linxi
@@ -109,6 +128,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `resample_sr = 0`（0 沿用 `sample_rate`；>0 且 ≥16000 时重采样输出）
   - `export_format = "WAV"`（WAV/MP3/FLAC）
   - `sid = 0`（多说话人 id；单人模型接受但无影响）
+  - 实时（里程碑 2）：`rt_window_ms = 300`、`rt_hop_ms = 100`（窗长与步长，`hop_ms ≤ window_ms`）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = false`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
 - 非法值（越界、错类型、未知键）显式报错，不静默回退。
 
 ### 库接口（概念；具体签名在设计定）
@@ -127,7 +147,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
 ## 不做（v1）
 - 不做实时麦克风/扬声器链路（里程碑 2）。
 - 不做 `split_audio` 静音切分。
-- 不做 UI、HTTP/WebSocket 服务、分布式客户端/服务端。
+- 不做 UI、HTTP/WebSocket 服务、分布式客户端/服务端；实时传输仅为双向 TCP 帧流。
 - 不做通用 ONNX 模型支持（只支持 RVC v2 固定架构 + 现有导出权重）。
 - 不做量化（FP32 首版）、不训练模型、不做 NPU。
 - 不兼容已删除旧项目 `Iridium-RVC-rs` 的 crate/配置/CLI。
@@ -135,4 +155,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
 ## 落地后改纲要的句子
 - 「现状」加载与性能数值：补进程内产物缓存（重复构建管线不再重读模型/index）与派生表缓存（resample 相位表、deconv 打包、FFT/cents 表、index 线程池）的实测前后数值。
 - 「模块」节：`irvc-pipeline` 增加进程内产物缓存与 resample 相位表；`irvc-cpu` 增加 deconv 打包缓存与通用并行分块；`irvc-cli` bench 复用缓存图对象。
-- 「未决」节：删掉已实现的候选（resample 相位表、deconv 打包缓存、FFT/常量、index 线程），记录其余候选的新排序。
+- 「现状」性能与质量段：加入实时流式引擎的压测数值（P95 延迟、最大堆积、三组窗/步配置的每跳墙钟与吞吐）。
+- 「模块」节：新增实时模块（帧协议、环形缓冲、滑动窗调度、跨窗状态容器、VAD、mock 对端）与 `serve` CLI。
+- 「未决」节：删掉「实时链路（里程碑 2）尚未开始」与相关条目。
+- 「不做（v1）」已改：实时仅做 TCP 帧流，不做音频设备 I/O。

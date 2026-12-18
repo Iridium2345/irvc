@@ -33,6 +33,55 @@ pub(super) fn validate_extra(p: &Params) -> Result<()> {
     if p.sid < 0 {
         return Err(Error::params(format!("sid {} must be >= 0", p.sid)));
     }
+    validate_realtime(p)?;
+    Ok(())
+}
+
+fn validate_realtime(p: &Params) -> Result<()> {
+    if p.rt_window_ms < 10 {
+        return Err(Error::params(format!(
+            "rt_window_ms {} must be >= 10",
+            p.rt_window_ms
+        )));
+    }
+    if p.rt_hop_ms == 0 || p.rt_hop_ms > p.rt_window_ms {
+        return Err(Error::params(format!(
+            "rt_hop_ms {} must be in 1..=rt_window_ms ({})",
+            p.rt_hop_ms, p.rt_window_ms
+        )));
+    }
+    if p.rt_block_ms == 0 {
+        return Err(Error::params("rt_block_ms must be > 0"));
+    }
+    if p.rt_min_hop_ms > 0 || p.rt_max_hop_ms > 0 {
+        if p.rt_min_hop_ms == 0 || p.rt_min_hop_ms > p.rt_max_hop_ms {
+            return Err(Error::params(format!(
+                "dynamic hop range invalid: min {} max {}",
+                p.rt_min_hop_ms, p.rt_max_hop_ms
+            )));
+        }
+        if p.rt_max_hop_ms > p.rt_window_ms {
+            return Err(Error::params(format!(
+                "rt_max_hop_ms {} exceeds rt_window_ms {}",
+                p.rt_max_hop_ms, p.rt_window_ms
+            )));
+        }
+    }
+    if !(p.rt_vad_threshold_low > 0.0
+        && p.rt_vad_threshold_low < p.rt_vad_threshold_high
+        && p.rt_vad_threshold_high.is_finite())
+    {
+        return Err(Error::params(format!(
+            "rt_vad thresholds invalid: low {} high {}",
+            p.rt_vad_threshold_low, p.rt_vad_threshold_high
+        )));
+    }
+    if !(p.rt_backlog_limit_ms > 0.0 && p.rt_backlog_limit_ms.is_finite()) {
+        return Err(Error::params(format!(
+            "rt_backlog_limit_ms {} must be > 0",
+            p.rt_backlog_limit_ms
+        )));
+    }
     Ok(())
 }
 

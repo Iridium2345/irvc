@@ -40,6 +40,16 @@ pub(super) fn set_core(p: &mut Params, key: &str, v: toml::Value) -> Result<()> 
             p.export_format = ExportFormat::parse(&v.into_string(key)?)?;
         }
         "sid" => p.sid = v.into_i64(key)?,
+        "rt_window_ms" => p.rt_window_ms = int_u32(v, key)?,
+        "rt_hop_ms" => p.rt_hop_ms = int_u32(v, key)?,
+        "rt_block_ms" => p.rt_block_ms = int_u32(v, key)?,
+        "rt_min_hop_ms" => p.rt_min_hop_ms = int_u32(v, key)?,
+        "rt_max_hop_ms" => p.rt_max_hop_ms = int_u32(v, key)?,
+        "rt_vad" => p.rt_vad = v.into_bool(key)?,
+        "rt_vad_threshold_low" => p.rt_vad_threshold_low = v.into_f32(key)?,
+        "rt_vad_threshold_high" => p.rt_vad_threshold_high = v.into_f32(key)?,
+        "rt_backlog_limit_ms" => p.rt_backlog_limit_ms = v.into_f32(key)?,
+        "rt_listen" => p.rt_listen = v.into_string(key)?,
         other => {
             return Err(Error::params(format!("unknown config key `{other}`")));
         }

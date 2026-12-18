@@ -14,6 +14,7 @@ pub mod numpy_rng;
 pub mod pipeline;
 pub mod post;
 pub mod post_fx;
+pub mod realtime;
 pub mod resample;
 pub mod wav;
 

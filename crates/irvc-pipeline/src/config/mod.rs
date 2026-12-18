@@ -39,6 +39,16 @@ pub struct Params {
     pub resample_sr: u32,
     pub export_format: ExportFormat,
     pub sid: i64,
+    pub rt_window_ms: u32,
+    pub rt_hop_ms: u32,
+    pub rt_block_ms: u32,
+    pub rt_min_hop_ms: u32,
+    pub rt_max_hop_ms: u32,
+    pub rt_vad: bool,
+    pub rt_vad_threshold_low: f32,
+    pub rt_vad_threshold_high: f32,
+    pub rt_backlog_limit_ms: f32,
+    pub rt_listen: String,
 }
 
 impl Default for Params {
@@ -64,6 +74,16 @@ impl Default for Params {
             resample_sr: 0,
             export_format: ExportFormat::Wav,
             sid: 0,
+            rt_window_ms: 300,
+            rt_hop_ms: 100,
+            rt_block_ms: 50,
+            rt_min_hop_ms: 0,
+            rt_max_hop_ms: 0,
+            rt_vad: false,
+            rt_vad_threshold_low: 0.01,
+            rt_vad_threshold_high: 0.03,
+            rt_backlog_limit_ms: 3000.0,
+            rt_listen: "127.0.0.1:17600".to_string(),
         }
     }
 }
