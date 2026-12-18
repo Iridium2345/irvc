@@ -45,7 +45,14 @@
 
 ## 未决
 
-- 实时性能门禁（`bench --scenario realtime`，预算每 hop）：阶段口径 `cpu`、`hybrid`、`vulkan` 与跨 hop 流水线口径的记录数值见第 10 行；三者中只有 `cpu` 两口径在门禁内。可继续的方向：Vulkan generator 每轮 676 次 dispatch（激活折叠后）、547 道屏障（相邻派发共享缓冲区），其中 conv 计算是主要 GPU 时间（`conv` shader 内层已用 vec4 shared 加载，实测 generator T=34 的 conv 吞吐 557–1286 GFLOP/s，设备峰值 3.7 TFLOP/s）；逐元素链（generator 130 对、rmvpe 57 对）尚未融合；vulkan conv 网格受 workgroup 数限制（1 组 19 GFLOP/s、8 组 471、64 组 899），而 generator 多是 T=34 小通道，网格天然只有 1–8 组，需缩小 64x64 瓦片才能提升；Vulkan 前端 contentvec/rmvpe 走 vulkan 时 front 95.4 ms。
-- `Tensor` 的 `Reshape`/`Unsqueeze`/`Squeeze` 仍复制数据（contentvec Reshape ~0.8ms）；消除需共享存储视图，属架构级改动。
+- 实时性能门禁（`bench --scenario realtime`，预算每 hop）：阶段口径 `cpu`、`hybrid`、`vulkan` 与跨 hop 流水线口径的记录数值见第 10 行；三者中只有 `cpu` 两口径在门禁内。
+  - `hybrid` 实测（`taskset -c 0-11`，release，多次运行）：阶段 hop 89–98 ms（门禁 ≤90）、流水线 hop 82–86 ms（门禁 ≤50）。流水线 hop 由 CPU 前端墙钟决定：contentvec 单跑 40–45 ms、rmvpe 单跑 44–50 ms，同进程并发（共用一个 12 线程池）时各自变慢（contentvec 53 ms / rmvpe 64 ms）合计 ~82 ms；generator（Vulkan 47–50 ms）被前端盖住。把 contentvec（101 ms）或 rmvpe（69 ms）搬到 GPU 都更慢，故现有分工（前端 CPU + Generator Vulkan）里前端 CPU 是短板。
+  - 候选（未验证，按估计收益排序）：
+    1. 前端提交开销：每跳 457 次提交（contentvec 162 / rmvpe 295），空提交实测 47–56 µs → ~20 ms/跳。方向：减少提交次数（相邻算子合并进一次提交）或降低单次唤醒成本。
+    2. rmvpe 512→512 conv：31 次 × 0.505 ms = 15.7 ms（占 rmvpe conv 合计 38.2 ms 的 41%）；`n_pos=8` 只用 AVX-512 微瓦片 `nr=32` 的 1/4 宽度，权重 9.4 MB 流式读 31 次 ≈ 292 MB。方向：为窄 n 选更窄的瓦片。
+    3. contentvec MatMul（85 次 23 ms，`m=33` skinny）：读 B 带宽 11.5 GB/s（33×768×768）、14.5 GB/s（33×768×3072），DRAM 峰值 28–31 GB/s。方向：split-K 或重排 B 的遍历让 B 连续流式读。
+    4. Vulkan generator 每轮 676 次 dispatch（激活折叠后）、547 道屏障，conv 是主要 GPU 时间（`conv` shader 内层已用 vec4 shared 加载，T=34 的 conv 吞吐 557–1286 GFLOP/s）；conv 网格受 workgroup 数限制（1 组 19 GFLOP/s、8 组 471、64 组 899），generator 多是 T=34 小通道只有 1–8 组，需缩小 64×64 瓦片。
+    5. 逐元素链未融合（generator 130 对、rmvpe 57 对）。
+    6. `Tensor` 的 `Reshape`/`Unsqueeze`/`Squeeze` 仍复制数据（contentvec Reshape ~0.8 ms）；消除需共享存储视图，属架构级改动。
+- 已试且不成立的方向（均经 A/B 实测后回退，不重做）：同图 CPU/GPU 数据并行切分；原子游标线程池（contentvec 36.9 → 111 ms）；前端两阶段顺序执行（流水线 hop 85.7 → 116.2 ms）；直接 3×3 卷积（无差异）；线程数调优（流水线 hop 不降）；线程池 lane 分区（并发 65.7 → 64.4 ms，`pipe_hop_ms` 83.0 → 86.5）；worker 数改为 `threads()-1`（无差异）；matmul 列带加宽（无差异）。
 - 实时链路（里程碑 2）尚未开始；`HopPipeline::run` 为其调度骨架。
-- 同图内 CPU/GPU 数据并行切分实测为负收益（见上），不启用。
