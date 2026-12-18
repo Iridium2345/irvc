@@ -8,12 +8,19 @@ layout(push_constant) uniform Params { uint p[32]; };
 
 // Implicit-GEMM tiling: 64 channels x 64 spatial positions per workgroup,
 // 16 reduction steps per shared tile, 4x4 register tile per thread.
+//
+// The shared tiles are stored as vec4 rows: a thread's four register-tile
+// channels (or positions) are one 16-byte-aligned vec4, so the inner loop does
+// two LDS.128 per 16 FMAs instead of eight scalar LDS.32.
 const uint TM = 64u;
 const uint TN = 64u;
 const uint TK = 16u;
+const uint TV = 4u;
+const uint ROWS = TM / TV;   // 16 vec4 per row of channels
+const uint COLS = TN / TV;   // 16 vec4 per row of positions
 
-shared float wt[TK][TM + 1u];
-shared float xt[TK][TN + 1u];
+shared vec4 wtv[TK][ROWS];
+shared vec4 xtv[TK][COLS + 1u];
 shared uint kci[TK];
 shared uint kki[TK];
 shared uint kkj[TK];
@@ -83,48 +90,61 @@ void main() {
             }
         }
         barrier();
-        for (uint s = 0u; s < 4u; ++s) {
-            uint idx = tid + s * 256u;
-            uint kk = idx / TM;
-            uint mm = idx % TM;
+
+        // One vec4 of weights per thread: channels co_base + m4*4 + 0..3.
+        {
+            uint kk = tid / ROWS;
+            uint m4 = tid % ROWS;
             uint k = k0 + kk;
-            uint co = co_base + mm;
-            float v = 0.0;
-            if (k < ktot && co < cout_g)
-                v = w[(g * cout_g + co) * ktot + k];
-            wt[kk][mm] = v;
+            uint co = co_base + m4 * TV;
+            float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+            if (k < ktot) {
+                uint base = g * cout_g;
+                if (co + 0u < cout_g) v0 = w[(base + co + 0u) * ktot + k];
+                if (co + 1u < cout_g) v1 = w[(base + co + 1u) * ktot + k];
+                if (co + 2u < cout_g) v2 = w[(base + co + 2u) * ktot + k];
+                if (co + 3u < cout_g) v3 = w[(base + co + 3u) * ktot + k];
+            }
+            wtv[kk][m4] = vec4(v0, v1, v2, v3);
         }
-        for (uint s = 0u; s < 4u; ++s) {
-            uint idx = tid + s * 256u;
-            uint kk = idx / TN;
-            uint j = idx % TN;
+
+        // One vec4 of activations per thread: positions pos_base + j4*4 + 0..3.
+        {
+            uint kk = tid / COLS;
+            uint j4 = tid % COLS;
             uint k = k0 + kk;
-            uint pos = pos_base + j;
-            float v = 0.0;
-            if (k < ktot && pos < spatial) {
-                int ih = int(poh[j] * sh + kki[kk] * dh) - int(ph);
-                int iw = int(pow_[j] * sw + kkj[kk] * dw) - int(pw);
-                if (ih >= 0 && ih < int(h) && iw >= 0 && iw < int(wd)) {
-                    uint ci = g * cin_g + kci[kk];
-                    v = x[((ni * cin + ci) * h + uint(ih)) * wd + uint(iw)];
+            uint j = j4 * TV;
+            float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+            if (k < ktot) {
+                uint kih = kki[kk];
+                uint kiw = kkj[kk];
+                uint ci = g * cin_g + kci[kk];
+                uint plane = (ni * cin + ci) * h;
+                for (uint t = 0u; t < TV; ++t) {
+                    uint pos = pos_base + j + t;
+                    if (pos >= spatial) break;
+                    int ih = int(poh[j + t] * sh + kih * dh) - int(ph);
+                    int iw = int(pow_[j + t] * sw + kiw * dw) - int(pw);
+                    if (ih >= 0 && ih < int(h) && iw >= 0 && iw < int(wd)) {
+                        float v = x[(plane + uint(ih)) * wd + uint(iw)];
+                        if (t == 0u) v0 = v;
+                        else if (t == 1u) v1 = v;
+                        else if (t == 2u) v2 = v;
+                        else v3 = v;
+                    }
                 }
             }
-            xt[kk][j] = v;
+            xtv[kk][j4] = vec4(v0, v1, v2, v3);
         }
         barrier();
+
         for (uint kk = 0u; kk < TK; ++kk) {
-            float b0 = wt[kk][ty * 4u + 0u];
-            float b1 = wt[kk][ty * 4u + 1u];
-            float b2 = wt[kk][ty * 4u + 2u];
-            float b3 = wt[kk][ty * 4u + 3u];
-            float c0 = xt[kk][tx * 4u + 0u];
-            float c1 = xt[kk][tx * 4u + 1u];
-            float c2 = xt[kk][tx * 4u + 2u];
-            float c3 = xt[kk][tx * 4u + 3u];
-            a00 += b0 * c0; a01 += b0 * c1; a02 += b0 * c2; a03 += b0 * c3;
-            a10 += b1 * c0; a11 += b1 * c1; a12 += b1 * c2; a13 += b1 * c3;
-            a20 += b2 * c0; a21 += b2 * c1; a22 += b2 * c2; a23 += b2 * c3;
-            a30 += b3 * c0; a31 += b3 * c1; a32 += b3 * c2; a33 += b3 * c3;
+            vec4 b = wtv[kk][ty];
+            vec4 c = xtv[kk][tx];
+            a00 += b.x * c.x; a01 += b.x * c.y; a02 += b.x * c.z; a03 += b.x * c.w;
+            a10 += b.y * c.x; a11 += b.y * c.y; a12 += b.y * c.z; a13 += b.y * c.w;
+            a20 += b.z * c.x; a21 += b.z * c.y; a22 += b.z * c.z; a23 += b.z * c.w;
+            a30 += b.w * c.x; a31 += b.w * c.y; a32 += b.w * c.z; a33 += b.w * c.w;
         }
         barrier();
     }
