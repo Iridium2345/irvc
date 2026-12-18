@@ -44,8 +44,8 @@ WAV (tgt_sr)
 
 ### 性能与并行
 - CPU kernel：AVX-512 优先（`is_x86_feature_detected!`），AVX2 与标量回退；多线程走常驻工作线程池（`par/pool.rs`，`OnceLock` 首次使用时创建，调用方按行块提交、阻塞等完成并把任务 panic 回抛；工作线程内的嵌套切分内联执行）。`par::task_rows` 决定每任务行数。
-- 关键 kernel：共享微瓦片核（`kernels/`）：一次 kernel 计算 `C[r,j] += Σ_{g,t} A[r,g,t]*B[g,t,j]`，A/B 的行、组、抽头、列步长由调用方给出，输出按 8x32（AVX-512）或 4x16（AVX2）分块，标量层作为参考实现；`tile()` 校验步长跨度并把失败沿返回值上抛。
-  - matmul/gemm：`gemm/product.rs` 按行块并行调用微瓦片；`gemm_transpose` 通过步长（不做整矩阵转置）；`[batch,1,k] x [k,n]` 广播单行批量折叠成一次稠密乘积，其余批量在批维并行。
+- 关键 kernel：共享微瓦片核（`kernels/`）：一次 kernel 计算 `C[r,j] += Σ_{g,t} A[r,g,t]*B[g,t,j]`，A/B 的行、组、抽头、列步长由调用方给出，输出按 8x32（AVX-512）或 4x16（AVX2）分块，标量层作为参考实现；`tile()` 校验步长跨度并把失败沿返回值上抛。另有两个行主序专用微瓦片：`kernels::wide`（AVX-512 2x128，每步读 512 B 连续 B 条带）与 `kernels::narrow`（AVX2+FMA 8x8，累加器保持在 ymm 寄存器内，`nr < 8` 走掩码尾列），各自先检查 CPU 特性再启用。
+  - matmul/gemm：`gemm/product.rs` 按行块并行调用微瓦片；`gemm_transpose` 通过步长（不做整矩阵转置）；`[batch,1,k] x [k,n]` 广播单行批量折叠成一次稠密乘积，其余批量在批维并行。`product` 的分派优先 `gemm::narrow`（行主序、`n ≤ 8`、`k ≥ 64`，按 8 行块并行），其次 `gemm::skinny`（行主序、`m ≤ 56`、`n ≥ 768`、`k ≥ 512`、默认列带不足 128 列，按 128 列带与固定顺序 K 分块算部分和再按块序归约），否则走默认的行块/列带切分。
   - conv1d：`conv/conv1d.rs` 把输出列拆成整宽内部块（直接在输入上按 dil/stride 取窗，无 im2col）与边缘面板（每 (batch,group) 打包一次的 im2col 行）。
   - conv_transpose1d：`conv/conv_transpose1d.rs` + `conv/deconv1d.rs`（抽头/输入相位数据打包）+ `conv/deconv_run.rs` 按 `l mod stride` 分解输出相位，抽头权重打包一次、输入零填充一次，逐相位用微瓦片并把结果交织写回输出。
   - conv2d：`conv/conv2d.rs` + `conv/conv2d_panel.rs` 把每个 (batch,group) 的输出位置按 4M 元素上限分块打包 `K x chunk` 隐式 GEMM 面板（`K = cin_g*kh*kw`），权重行与面板交给微瓦片，按通道块并行写入互不重叠的连续输出行；有 bias 时先填列再 `beta=1`。
@@ -109,7 +109,7 @@ WAV (tgt_sr)
 | 线 | 状态 | 落地内容 |
 |---|---|---|
 | A 跨 hop 流水线 | 已落地 | `irvc-pipeline/src/pipeline/hop.rs`（`HopPipeline::run`）：front 工作线程 + generator 调用线程，有界队列深度 2；`stages::run_features/run_f0` 增加 `pad_seconds` 参数（离线 3 s，hop 0）；`bench --scenario realtime` 输出 `pipeline` 行 |
-| B CPU 权重流式内核 | 部分落地 | `gemm/product.rs`：行任务数不足线程数时按列带并行切分（`product_cols`/`tile_cols`/`col_band`）；`conv/conv2d.rs` 走共享 `dense_product`；2D ConvTranspose 按输出相位分解（`deconv2d.rs` + `deconv2d_job.rs`）；1D conv 未改 |
+| B CPU 权重流式内核 | 部分落地 | `gemm/product.rs`：行任务数不足线程数时按列带并行切分（`product_cols`/`tile_cols`/`col_band`）；`gemm/skinny.rs` + `kernels/wide.rs`（瘦长乘积 128 列宽带、512 B 连续 B 条带、固定顺序 K 分块归约）；`gemm/narrow.rs` + `kernels/narrow.rs`（窄列乘积 8x8 AVX2 瓦片）；`conv/conv2d.rs` 走共享 `dense_product`；2D ConvTranspose 按输出相位分解（`deconv2d.rs` + `deconv2d_job.rs`）；1D conv 未改 |
 | C Vulkan 批次与宿主边界 | 部分落地 | `vk/mod.rs`：`MAX_SETS` 64→1024（描述符池同扩）；`device_data/split.rs`：`Split` 走设备逐输出切片（尺寸取 sizes 输入，次 `split` 属性，再三等分；校验输出个数与尺寸和）；`device/select.rs` + `ops_math/select.rs`：`Equal`/`Less`/`Greater`、`Where`、`CumSum` 走设备；`device/kernel.rs`：`BatchNormalization` 走设备（缓存仿射系数 + 广播 Mul/Add）；`ReduceMean`/`ReduceSum` 要求设备输入；`RandomNormalLike` 只读形状不下载；宿主常量按值缓存跨 run（≤4096 F32 元素，feed 不缓存）；仍为宿主节点：`ConstantOfShape`、`ScatterND`、`Range`、`Cast`（非 F32）、`Expand`；每派发一屏障未改 |
 | D 同图 CPU/GPU 并行 | 不启用 | 已实测并回退：按输出通道 70/30 切一次 1-D Conv，T=34/170/340 从 65.1/181.0/335.4 ms 变为 89.3/296.1/561.2 ms（数值一致但全为负收益）；见 `docs/spec.md` 的未启用条款 |
 
@@ -119,7 +119,7 @@ WAV (tgt_sr)
 |---|---|
 | `irvc-pipeline/src/pipeline/hop.rs` | `HopPipeline`、`HopResult`、front/generator 调度与有界队列 |
 | `irvc-cli/src/bench.rs` `bench/args.rs` | `--params`、`stage_budget`/`pipeline_budget`、`pipeline` 行 |
-| `irvc-cpu/src/gemm/product.rs` `conv/conv2d.rs` `conv/deconv2d*.rs` | 列带并行切分、相位分解反卷积 |
+| `irvc-cpu/src/gemm/{product,skinny,narrow}.rs` `kernels/{wide,narrow}.rs` `conv/conv2d.rs` `conv/deconv2d*.rs` | 列带并行切分、128 列宽带瘦长乘积、窄列 8x8 乘积、相位分解反卷积 |
 | `irvc-vulkan/src/vk/mod.rs` | `MAX_SETS` 1024 |
 | `irvc-graph/src/device_data/{mod,split}.rs` | 设备 `Split` 计划与执行 |
 
@@ -131,6 +131,7 @@ WAV (tgt_sr)
 | 阶段错误传播 | 同上（`HopPipeline::run` 返回 `Err`，不产出部分结果） |
 | 2D ConvTranspose parity | `irvc-cpu/tests/conv_transpose2d_parity.rs` |
 | 列带并行切分覆盖 | `irvc-cpu/tests/gemm_parity.rs` / `conv2d_parity.rs` |
+| 宽瓦片/窄瓦片 parity 与确定性 | `irvc-cpu/src/kernels/wide_tests.rs`、`narrow_tests.rs`、`irvc-cpu/tests/gemm_parity.rs`（`skinny_*` / `narrow_*`） |
 | 设备 `Split` 驻留与 parity | `irvc-vulkan/tests/dataops_graph*.rs`、`residency*.rs` |
 | 性能门禁 | `bench --scenario realtime` 输出 |
 

@@ -128,6 +128,57 @@ fn gemm_matches_reference() {
 }
 
 #[test]
+fn skinny_matmul_matches_reference() {
+    let mut seed = 123u64;
+    for (m, n, k) in [
+        (33usize, 768usize, 768usize),
+        (49, 768, 3072),
+        (7, 1024, 640),
+        (2, 777, 520),
+        (56, 768, 512),
+    ] {
+        let a = lcg(&mut seed, m * k);
+        let b = lcg(&mut seed, k * n);
+        let at = Tensor::new_f32(vec![m, k], a.clone()).unwrap();
+        let bt = Tensor::new_f32(vec![k, n], b.clone()).unwrap();
+        let out = matmul(&at, &bt).unwrap();
+        let want = naive_matmul(&a, &b, m, n, k);
+        assert_close(&format!("skinny {m}x{n}x{k}"), out.as_f32().unwrap(), &want);
+        let again = matmul(&at, &bt).unwrap();
+        assert_eq!(
+            out.as_f32().unwrap(),
+            again.as_f32().unwrap(),
+            "skinny {m}x{n}x{k} must be deterministic"
+        );
+    }
+}
+
+#[test]
+fn narrow_matmul_matches_reference() {
+    let mut seed = 777u64;
+    for (m, n, k) in [
+        (32usize, 8usize, 72usize),
+        (17, 5, 131),
+        (64, 1, 64),
+        (9, 8, 63),
+    ] {
+        let a = lcg(&mut seed, m * k);
+        let b = lcg(&mut seed, k * n);
+        let at = Tensor::new_f32(vec![m, k], a.clone()).unwrap();
+        let bt = Tensor::new_f32(vec![k, n], b.clone()).unwrap();
+        let out = matmul(&at, &bt).unwrap();
+        let want = naive_matmul(&a, &b, m, n, k);
+        assert_close(&format!("narrow {m}x{n}x{k}"), out.as_f32().unwrap(), &want);
+        let again = matmul(&at, &bt).unwrap();
+        assert_eq!(
+            out.as_f32().unwrap(),
+            again.as_f32().unwrap(),
+            "narrow {m}x{n}x{k} must be deterministic"
+        );
+    }
+}
+
+#[test]
 fn matmul_rejects_bad_shapes() {
     let a = Tensor::new_f32(vec![4, 3], vec![0.0; 12]).unwrap();
     let b = Tensor::new_f32(vec![5, 2], vec![0.0; 10]).unwrap();

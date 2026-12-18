@@ -10,9 +10,15 @@ use irvc_core::{Error, Result};
 pub(crate) mod avx2;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512;
+pub(crate) mod narrow;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod narrow_tests;
 pub(crate) mod scalar;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
+pub(crate) mod wide;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod wide_tests;
 
 /// Micro-tile shape of the active SIMD tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

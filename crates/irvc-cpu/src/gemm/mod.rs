@@ -1,7 +1,9 @@
 //! CPU kernels for MatMul and Gemm built on the shared micro-tile kernel.
 
+mod narrow;
 mod output;
 mod product;
+mod skinny;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -178,6 +178,9 @@ pub(crate) fn product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
     let threads = crate::par::threads();
     let rows_per_task = task_rows(p.m, tier().mr);
     let row_tasks = p.m.div_ceil(rows_per_task);
+    if super::narrow::wants(p) {
+        return super::narrow::product_narrow(p, out);
+    }
     let (bands, cw) = col_band(p, threads);
     if bands <= row_tasks {
         return product_rows(p, out, rows_per_task);
@@ -188,6 +191,9 @@ pub(crate) fn product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
     let col_traffic = bands as u64 * a_elems;
     if row_traffic < col_traffic {
         return product_rows(p, out, rows_per_task);
+    }
+    if super::skinny::wants(p, cw) {
+        return super::skinny::product_skinny(p, out);
     }
     product_cols(p, out, bands, cw)
 }
