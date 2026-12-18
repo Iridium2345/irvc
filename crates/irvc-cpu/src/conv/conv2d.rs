@@ -1,15 +1,13 @@
 //! CPU kernel for 2-D Conv.
 //!
-//! 2-D Conv is an implicit GEMM: the input taps for one output position chunk
-//! are packed into a `K x chunk` panel (`K = cin_g * kh * kw`, see
-//! [`conv2d_panel`]) and the shared micro-tile kernel multiplies the
-//! `[cout_g, K]` weight rows against it. Channel rows of the output stay
-//! contiguous, so the parallel split over channel blocks writes disjoint
-//! slices of `y`.
-//!
-//! The panel and the per-chunk output scratch come from [`crate::scratch`],
-//! which reuses per-thread buffers: allocating and zero-filling them per chunk
-//! dominated the small-conv path.
+//! 2-D Conv is an implicit GEMM: the input taps for the output positions are
+//! packed into a `K x cn` panel (`K = cin_g * kh * kw`, see [`conv2d_panel`])
+//! and the shared micro-tile kernel multiplies the `[cout_g, K]` weight rows
+//! against it. When one panel covers every position the product writes `y`
+//! in place, so the conv costs one pack plus one dense product — the same
+//! shape of work as a matmul. Wider panels than the scratch cap split the
+//! positions into chunks, each multiplied into a scratch tile and copied into
+//! its `y` columns.
 
 use irvc_backend::ConvAttr;
 use irvc_core::{Error, Result, Tensor};
@@ -18,48 +16,58 @@ use super::conv2d_panel::{Geom, chunk_len, fill_bias, pack_panel};
 use super::{bias_vec, out_len};
 use crate::gemm::{Product, dense_product};
 
-/// Packed panel of output positions `p0..p0 + cn`.
-struct Chunk<'a> {
-    panel: &'a [f32],
-    p0: usize,
-    cn: usize,
+/// Add the per-channel bias to every value of `y` (channel rows of `n_pos`).
+fn add_bias(y: &mut [f32], bias: Option<&[f32]>, cout: usize, n_pos: usize) {
+    let Some(bs) = bias else {
+        return;
+    };
+    for co in 0..cout {
+        let b = bs[co];
+        for v in &mut y[co * n_pos..(co + 1) * n_pos] {
+            *v += b;
+        }
+    }
 }
 
-/// Accumulate one position chunk `p0..p0 + cn` of `y` from the packed panel,
-/// through the shared dense product (row or column-band parallel split).
-fn gemm_chunk(g: &Geom<'_>, ch: &Chunk<'_>, y: &mut [f32], bias: Option<&[f32]>) -> Result<()> {
+/// Multiply `[cout, k]` weights against a packed `[k, cn]` panel into `y`
+/// (channel rows of `n_pos`) at columns `p0..p0 + cn`.
+fn product_into(g: &Geom<'_>, panel: &[f32], p0: usize, cn: usize, y: &mut [f32]) -> Result<()> {
     let (n_pos, cout, k) = (g.n_pos(), g.cout, g.k());
+    if p0 == 0 && cn == n_pos {
+        let p = Product {
+            a: g.w,
+            a_row: k,
+            a_k: 1,
+            b: panel,
+            b_row: n_pos,
+            b_col: 1,
+            m: cout,
+            n: n_pos,
+            k,
+        };
+        return dense_product(&p, y);
+    }
     let p = Product {
         a: g.w,
         a_row: k,
         a_k: 1,
-        b: ch.panel,
-        b_row: ch.cn,
+        b: panel,
+        b_row: cn,
         b_col: 1,
         m: cout,
-        n: ch.cn,
+        n: cn,
         k,
     };
-    crate::scratch::with_tmp(cout * ch.cn, |tmp| -> Result<()> {
+    crate::scratch::with_tmp(cout * cn, |tmp| -> Result<()> {
         dense_product(&p, tmp)?;
         for co in 0..cout {
-            let dst = &mut y[co * n_pos + ch.p0..][..ch.cn];
-            let src = &tmp[co * ch.cn..][..ch.cn];
-            match bias {
-                Some(bs) => {
-                    let b = bs[co];
-                    for (d, s) in dst.iter_mut().zip(src) {
-                        *d = *s + b;
-                    }
-                }
-                None => dst.copy_from_slice(src),
-            }
+            y[co * n_pos + p0..][..cn].copy_from_slice(&tmp[co * cn..][..cn]);
         }
         Ok(())
     })
 }
 
-/// Run one `(batch, group)` slice chunk by chunk.
+/// Run one `(batch, group)` slice over all output positions.
 fn conv2d_slice(
     geom: &Geom<'_>,
     chunk: usize,
@@ -71,16 +79,26 @@ fn conv2d_slice(
         fill_bias(y_group, bias, n_pos);
         return Ok(());
     }
-    let mut p0 = 0;
-    while p0 < n_pos {
-        let cn = chunk.min(n_pos - p0);
-        crate::scratch::with_panel(k * cn, |panel| -> Result<()> {
-            pack_panel(geom, panel, cn, p0);
-            let ch = Chunk { panel, p0, cn };
-            gemm_chunk(geom, &ch, y_group, bias)
+    if chunk >= n_pos {
+        crate::scratch::with_panel(k * n_pos, |panel| -> Result<()> {
+            pack_panel(geom, panel, n_pos, 0);
+            product_into(geom, panel, 0, n_pos, y_group)
         })?;
-        p0 += cn;
+        add_bias(y_group, bias, geom.cout, n_pos);
+        return Ok(());
     }
+    let mut p0 = 0;
+    crate::scratch::with_panel(k * chunk, |panel| -> Result<()> {
+        while p0 < n_pos {
+            let cn = chunk.min(n_pos - p0);
+            // pack_panel writes the whole panel slice it is given.
+            pack_panel(geom, &mut panel[..k * cn], cn, p0);
+            product_into(geom, &panel[..k * cn], p0, cn, y_group)?;
+            p0 += cn;
+        }
+        Ok(())
+    })?;
+    add_bias(y_group, bias, geom.cout, n_pos);
     Ok(())
 }
 

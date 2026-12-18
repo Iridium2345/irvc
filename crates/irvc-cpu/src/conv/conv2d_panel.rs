@@ -6,9 +6,11 @@
 
 use crate::par::par_rows;
 
-/// Panel buffer cap in floats (4 MiB): position chunks keep the packed taps
-/// cache-resident and bound the scratch allocation for wide feature maps.
-const PANEL_CAP: usize = 1 << 20;
+/// Panel buffer cap in floats (16 MiB): a conv whose packed taps fit one
+/// panel takes the direct-write path (the product writes `y` in place), which
+/// measured ~20% faster than the chunked path on the rmvpe shapes. Wider
+/// panels split the output positions into chunks bounded by the scratch.
+const PANEL_CAP: usize = 1 << 22;
 
 /// One `(batch, group)` slice of a 2-D convolution viewed as a GEMM.
 pub(super) struct Geom<'a> {
