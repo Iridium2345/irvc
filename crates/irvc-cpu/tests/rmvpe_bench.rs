@@ -8,7 +8,7 @@ mod common;
 use std::time::Instant;
 
 use common::lcg;
-use irvc_backend::{ConvAttr, GruAttr, PoolAttr};
+use irvc_backend::{ConvAttr, Epilogue, GruAttr, PoolAttr};
 use irvc_core::Tensor;
 use irvc_cpu::conv::conv;
 use irvc_cpu::gru::gru;
@@ -46,6 +46,7 @@ fn bench_conv(shape: ConvShape, reps: usize) {
         pads: vec![pad, pad, pad, pad],
         dilations: vec![1, 1],
         group: 1,
+        epilogue: Epilogue::None,
     };
     let ms = best_ms(reps, || {
         let out = conv(&x, &wt, Some(&b), &attr).unwrap();

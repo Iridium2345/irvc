@@ -1,6 +1,6 @@
 //! Conv / ConvTranspose parity tests.
 
-use irvc_backend::{Backend, ConvAttr, ConvTransposeAttr};
+use irvc_backend::{Backend, ConvAttr, ConvTransposeAttr, Epilogue};
 use irvc_core::Tensor;
 use irvc_cpu::CpuBackend;
 use irvc_vulkan::VulkanBackend;
@@ -62,6 +62,7 @@ fn conv2d_parity() {
             pads: vec![pad, pad, pad, pad],
             dilations: vec![dil, dil],
             group: 1,
+            epilogue: Epilogue::None,
         };
         let rc = cpu.conv(&x, &w, Some(&b), &attr).unwrap();
         let rv = vk.conv(&x, &w, Some(&b), &attr).unwrap();

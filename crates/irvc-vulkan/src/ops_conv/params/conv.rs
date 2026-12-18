@@ -1,9 +1,19 @@
 //! Conv shader parameter packing for 1-D and 2-D kernels.
 
-use irvc_backend::{ConvAttr, DevTensor};
+use irvc_backend::{ConvAttr, DevTensor, Epilogue};
 use irvc_core::{Error, Result};
 
 use super::{AxisGeom, need_pads, tiled_groups};
+
+/// Epilogue written by the conv shader: `(code, alpha bits)` where code 0 is
+/// none, 1 relu, 2 leaky relu with the alpha in the second word.
+fn epilogue_words(ep: Epilogue) -> (u32, u32) {
+    match ep {
+        Epilogue::None => (0, 0),
+        Epilogue::Relu => (1, 0),
+        Epilogue::LeakyRelu(a) => (2, a.to_bits()),
+    }
+}
 
 fn conv1d_dims(
     x: &DevTensor,
@@ -44,6 +54,7 @@ pub(crate) fn conv1d_params(
     let (n, cin, cout, lin, k) = conv1d_dims(x, w, group)?;
     let g = conv1d_geom(attr, k)?;
     let lout = g.conv_out_len(lin)?;
+    let (ep_code, ep_alpha) = epilogue_words(attr.epilogue);
     let params = vec![
         0,
         cin as u32,
@@ -62,6 +73,8 @@ pub(crate) fn conv1d_params(
         lout as u32,
         group as u32,
         has_bias,
+        ep_code,
+        ep_alpha,
     ];
     let groups = tiled_groups(lout, cout / group, n, group)?;
     Ok((params, vec![n, cout, lout], groups))
@@ -113,6 +126,7 @@ pub(crate) fn conv2d_params(
     let (gh, gw) = conv2d_geom(attr, kh, kw)?;
     let oh = gh.conv_out_len(h)?;
     let ow = gw.conv_out_len(wd)?;
+    let (ep_code, ep_alpha) = epilogue_words(attr.epilogue);
     let params = vec![
         0,
         cin as u32,
@@ -131,6 +145,8 @@ pub(crate) fn conv2d_params(
         ow as u32,
         group as u32,
         has_bias,
+        ep_code,
+        ep_alpha,
     ];
     let groups = tiled_groups(oh * ow, cout / group, n, group)?;
     Ok((params, vec![n, cout, oh, ow], groups))

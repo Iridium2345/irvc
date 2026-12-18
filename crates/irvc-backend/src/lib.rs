@@ -32,6 +32,17 @@ impl BackendKind {
     }
 }
 
+/// Activation a conv kernel applies to its output while the accumulator is
+/// still in registers. The graph executor records the activation of a `Conv`
+/// whose sole consumer is that activation, so the consumer node then has no
+/// work of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Epilogue {
+    None,
+    Relu,
+    LeakyRelu(f32),
+}
+
 /// Attributes of an ONNX `Conv` node (rank 3 = 1-D, rank 4 = 2-D).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvAttr {
@@ -40,6 +51,7 @@ pub struct ConvAttr {
     pub pads: Vec<usize>,
     pub dilations: Vec<usize>,
     pub group: usize,
+    pub epilogue: Epilogue,
 }
 
 impl ConvAttr {
@@ -51,6 +63,7 @@ impl ConvAttr {
             pads: vec![pad, pad],
             dilations: vec![dilation],
             group,
+            epilogue: Epilogue::None,
         }
     }
 }

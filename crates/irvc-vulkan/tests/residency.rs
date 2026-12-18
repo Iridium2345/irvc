@@ -121,9 +121,11 @@ fn check_chain_parity(w: &[f32], g: &[f32]) {
 }
 
 fn check_first_stats(s1: &VkStats) {
-    // 3 nodes => 3 dispatches; one host feed + 4 initializers uploaded once,
-    // only the single graph output downloaded.
-    assert_eq!(s1.dispatches, 3, "dispatches: {s1:?}");
+    // conv1, LeakyRelu, conv2 => 2 dispatches: the activation is folded into
+    // conv1's output write and its node moves the value without a dispatch.
+    // One host feed + 4 initializers uploaded once, only the single graph
+    // output downloaded.
+    assert_eq!(s1.dispatches, 2, "dispatches: {s1:?}");
     assert_eq!(
         s1.uploads, 5,
         "uploads must be feed + initializers only: {s1:?}"
@@ -134,7 +136,7 @@ fn check_first_stats(s1: &VkStats) {
     );
     assert_eq!(
         s1.batches, 1,
-        "all three nodes record into one batch: {s1:?}"
+        "both dispatches record into one batch: {s1:?}"
     );
 }
 
@@ -144,8 +146,8 @@ fn check_second_stats(s1: &VkStats, s2: &VkStats) {
     assert_eq!(s2.uploads, 6, "second run uploads only the feed: {s2:?}");
     assert_eq!(s2.downloads, 2, "second run downloads its output: {s2:?}");
     assert_eq!(
-        s2.dispatches, 6,
-        "second run dispatches 3 more nodes: {s2:?}"
+        s2.dispatches, 4,
+        "second run dispatches the same 2 nodes again: {s2:?}"
     );
     assert_eq!(
         s2.buffers_created, s1.buffers_created,

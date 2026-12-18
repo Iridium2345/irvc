@@ -131,7 +131,7 @@ impl Graph {
         timings: &mut Option<&mut Vec<OpTiming>>,
     ) -> Result<()> {
         for (i, node) in self.nodes.iter().enumerate() {
-            let outs = self.exec_timed(node, cfg, run, timings)?;
+            let outs = self.exec_timed(i, node, cfg, run, timings)?;
             let n_out = node.outputs.iter().filter(|o| !o.is_empty()).count();
             if outs.len() != n_out {
                 return Err(Error::inference(format!(
@@ -149,11 +149,19 @@ impl Graph {
 
     fn exec_timed(
         &self,
+        idx: usize,
         node: &GraphNode,
         cfg: &RunCfg<'_>,
         run: &mut Run<'_, '_>,
         timings: &mut Option<&mut Vec<OpTiming>>,
     ) -> Result<Vec<Val>> {
+        // The fold pays off only on a device, where the standalone activation
+        // is its own dispatch over a buffer a conv just wrote.
+        let fold = cfg.backend.device_exec().is_some();
+        let fuse = self.fusion.for_node(idx, fold);
+        if fuse.folded {
+            return crate::fusion::take_folded(run.env, node).map(|v| vec![v]);
+        }
         let n_out = node.outputs.iter().filter(|o| !o.is_empty()).count();
         let ctx = ExecCtx {
             op_type: &node.op_type,
@@ -161,6 +169,7 @@ impl Graph {
             attrs: &node.attrs,
             n_outputs: n_out,
             backend: cfg.backend,
+            epilogue: fuse.epilogue,
         };
         let started = Instant::now();
         let outs = self.exec_placed(&ctx, node, cfg, run).map_err(|e| {
@@ -228,15 +237,13 @@ fn release_dead_inputs(run: &mut Run<'_, '_>, node: &GraphNode, i: usize, cfg: &
         if cfg.output_names.contains(inp.as_str()) {
             continue;
         }
-        if let Some(v) = run.env.remove(inp) {
-            if let Val::Dev(d) = v
-                && let Some(dc) = run.dc.as_mut()
-            {
+        if let Some(v) = run.env.remove(inp)
+            && let Some(dc) = run.dc.as_mut()
+        {
+            if let Val::Dev(d) = v {
                 dc.dev.release(d);
             }
-            if let Some(dc) = run.dc.as_mut() {
-                dc.release_temp(inp);
-            }
+            dc.release_temp(inp);
         }
     }
 }

@@ -127,7 +127,7 @@ fn exec_conv(ctx: &ExecCtx<'_>, ins: &[Option<&Tensor>]) -> Result<Vec<Tensor>> 
     let x = req(ins, 0, ctx.op_type, ctx.name)?;
     let w = req(ins, 1, ctx.op_type, ctx.name)?;
     let b = opt(ins, 2);
-    let attr = opspec::conv_attr(ctx.attrs, x.rank(), &w.shape)?;
+    let attr = opspec::conv_attr(ctx.attrs, x.rank(), &w.shape, ctx.epilogue)?;
     Ok(vec![ctx.backend.conv(x, w, b, &attr)?])
 }
 

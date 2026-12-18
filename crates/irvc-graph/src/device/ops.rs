@@ -105,7 +105,7 @@ fn dev_conv(
     let x = dc.req(srcs, 0, op, name)?;
     let w = dc.req(srcs, 1, op, name)?;
     let b = opt_dev(dc, srcs, 2)?;
-    let attr = opspec::conv_attr(ctx.attrs, x.shape.len(), &w.shape)?;
+    let attr = opspec::conv_attr(ctx.attrs, x.shape.len(), &w.shape, ctx.epilogue)?;
     Ok(vec![dc.dev.conv(x, w, b, &attr)?])
 }
 

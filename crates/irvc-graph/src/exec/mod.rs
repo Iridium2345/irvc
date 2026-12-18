@@ -6,7 +6,7 @@ mod meta;
 mod random;
 mod select;
 
-use irvc_backend::Backend;
+use irvc_backend::{Backend, Epilogue};
 use irvc_core::{DType, Error, Result, Tensor};
 
 use crate::attrs::AttrMap;
@@ -55,6 +55,9 @@ pub struct ExecCtx<'a> {
     pub attrs: &'a AttrMap,
     pub n_outputs: usize,
     pub backend: &'a dyn Backend,
+    /// Activation folded into a `Conv` kernel's output write, when the node
+    /// following this conv is that activation.
+    pub epilogue: Epilogue,
 }
 
 pub fn exec_node(

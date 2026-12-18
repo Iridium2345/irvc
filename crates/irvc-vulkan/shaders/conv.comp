@@ -47,6 +47,8 @@ void main() {
     uint ow = p[14];
     uint group = p[15];
     uint has_bias = p[16];
+    uint ep_code = p[17];
+    float ep_alpha = uintBitsToFloat(p[18]);
     uint gz = gl_WorkGroupID.z;
     uint g = gz % group;
     uint ni = gz / group;
@@ -163,7 +165,10 @@ void main() {
         for (uint j = 0u; j < 4u; ++j) {
             uint pos = pos_base + tx * 4u + j;
             if (pos >= spatial) continue;
-            o[row + pos] = acc[i * 4u + j] + bv;
+            float v = acc[i * 4u + j] + bv;
+            if (ep_code == 1u) v = max(v, 0.0);
+            else if (ep_code == 2u && v < 0.0) v *= ep_alpha;
+            o[row + pos] = v;
         }
     }
 }

@@ -6,7 +6,7 @@
 mod common;
 
 use common::{assert_close, lcg};
-use irvc_backend::ConvAttr;
+use irvc_backend::{ConvAttr, Epilogue};
 use irvc_core::{Error, Tensor};
 use irvc_cpu::conv::conv;
 
@@ -93,6 +93,7 @@ fn check_conv2d(c: Conv2dCfg, with_bias: bool) {
         pads: c.pads.to_vec(),
         dilations: c.dil.to_vec(),
         group: c.group,
+        epilogue: Epilogue::None,
     };
     let got = conv(&xt, &wt, bt.as_ref(), &attr).unwrap();
     assert_eq!(got.shape, vec![c.batch, c.cout, oh_n, ow_n]);
@@ -213,6 +214,7 @@ fn conv2d_rejects_bad_params() {
         pads: vec![0, 0, 0, 0],
         dilations: vec![1, 1],
         group: 2,
+        epilogue: Epilogue::None,
     };
     let err = conv(&x, &w, None, &attr).unwrap_err();
     assert!(matches!(err, Error::Shape(_)), "group mismatch: {err:?}");
@@ -225,6 +227,7 @@ fn conv2d_rejects_bad_params() {
         pads: vec![0, 0, 0, 0],
         dilations: vec![1, 1],
         group: 1,
+        epilogue: Epilogue::None,
     };
     let err = conv(&x2, &w2, Some(&b), &attr1).unwrap_err();
     assert!(matches!(err, Error::Shape(_)), "bias length: {err:?}");

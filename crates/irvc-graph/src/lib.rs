@@ -4,6 +4,7 @@ pub mod attrs;
 pub mod device;
 mod device_data;
 pub mod exec;
+mod fusion;
 mod graph_host;
 mod graph_run;
 pub mod host_ops;
@@ -53,6 +54,7 @@ pub struct Graph {
     rng: Mutex<Rng>,
     weights: Mutex<HashMap<(u64, String), DevTensor>>,
     small: Mutex<SmallCache>,
+    fusion: fusion::Fusion,
 }
 
 impl Graph {
@@ -82,6 +84,7 @@ impl Graph {
             .filter(|n| !initializers.contains_key(n))
             .collect();
         let outputs: Vec<String> = g.outputs.iter().map(|v| v.name.clone()).collect();
+        let fusion = fusion::plan(&nodes, &outputs);
         Ok(Self {
             name: g.name.clone(),
             nodes,
@@ -92,6 +95,7 @@ impl Graph {
             rng: Mutex::new(Rng::new(rng_seed)),
             weights: Mutex::new(HashMap::new()),
             small: Mutex::new(HashMap::new()),
+            fusion,
         })
     }
 

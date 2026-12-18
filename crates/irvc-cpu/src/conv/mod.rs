@@ -9,7 +9,7 @@ mod deconv2d;
 mod deconv2d_job;
 mod deconv_run;
 
-use irvc_backend::{ConvAttr, ConvTransposeAttr};
+use irvc_backend::{ConvAttr, ConvTransposeAttr, Epilogue};
 use irvc_core::{Error, Result, Tensor};
 
 fn bias_vec(b: Option<&Tensor>, cout: usize) -> Result<Option<&[f32]>> {
@@ -56,6 +56,15 @@ fn deconv1d_attr(a: &ConvTransposeAttr) -> Result<(usize, usize, usize, usize, u
 }
 
 pub fn conv(x: &Tensor, w: &Tensor, b: Option<&Tensor>, a: &ConvAttr) -> Result<Tensor> {
+    // The activation fold exists for device kernels, where the standalone
+    // activation is its own dispatch. The graph executor records an epilogue
+    // only for backends with device memory, so a host caller passing one gets
+    // a clear error instead of a silently unactivated result.
+    if a.epilogue != Epilogue::None {
+        return Err(Error::unsupported(
+            "cpu conv cannot apply a folded activation epilogue",
+        ));
+    }
     match x.rank() {
         3 => conv1d::conv1d(x, w, b, a),
         4 => conv2d::conv2d(x, w, b, a),

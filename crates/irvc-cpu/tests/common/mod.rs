@@ -7,7 +7,7 @@
 
 pub mod elem;
 
-use irvc_backend::{ConvAttr, ConvTransposeAttr};
+use irvc_backend::{ConvAttr, ConvTransposeAttr, Epilogue};
 use irvc_core::Tensor;
 use irvc_cpu::conv::{conv, conv_transpose};
 
@@ -141,6 +141,7 @@ pub fn check_conv1d(c: ConvCfg, with_bias: bool) {
         pads: vec![c.pad0, c.pad1],
         dilations: vec![c.dil],
         group: c.group,
+        epilogue: Epilogue::None,
     };
     let got = conv(&xt, &wt, bt.as_ref(), &attr).unwrap();
     let want = ref_conv1d(&c, &x, &w, b.as_deref());

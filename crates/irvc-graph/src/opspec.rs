@@ -5,8 +5,8 @@
 //! place for every execution path.
 
 use irvc_backend::{
-    BinaryOp, ConvAttr, ConvTransposeAttr, GemmAttr, GruAttr, LayerNormAttr, PoolAttr, ReduceOp,
-    ResizeAttr, UnaryOp,
+    BinaryOp, ConvAttr, ConvTransposeAttr, Epilogue, GemmAttr, GruAttr, LayerNormAttr, PoolAttr,
+    ReduceOp, ResizeAttr, UnaryOp,
 };
 use irvc_core::{Error, Result};
 
@@ -59,7 +59,12 @@ fn kernel_shape(attrs: &AttrMap, w_shape: &[usize]) -> Result<Vec<usize>> {
     }
 }
 
-pub(crate) fn conv_attr(attrs: &AttrMap, x_rank: usize, w_shape: &[usize]) -> Result<ConvAttr> {
+pub(crate) fn conv_attr(
+    attrs: &AttrMap,
+    x_rank: usize,
+    w_shape: &[usize],
+    epilogue: Epilogue,
+) -> Result<ConvAttr> {
     let spatial = x_rank
         .checked_sub(2)
         .ok_or_else(|| Error::shape(format!("Conv expects rank >= 3 input, got rank {x_rank}")))?;
@@ -69,7 +74,17 @@ pub(crate) fn conv_attr(attrs: &AttrMap, x_rank: usize, w_shape: &[usize]) -> Re
         pads: spatial_vec(attrs, "pads", 2 * spatial, 0)?,
         dilations: spatial_vec(attrs, "dilations", spatial, 1)?,
         group: attrs.int_or("group", 1) as usize,
+        epilogue,
     })
+}
+
+/// Activation recorded as a conv epilogue: `Relu` or `LeakyRelu` with `alpha`.
+pub(crate) fn epilogue_of(op: &str, attrs: &AttrMap) -> Option<Epilogue> {
+    match op {
+        "Relu" => Some(Epilogue::Relu),
+        "LeakyRelu" => Some(Epilogue::LeakyRelu(attrs.float_or("alpha", 0.01))),
+        _ => None,
+    }
 }
 
 pub(crate) fn conv_transpose_attr(
