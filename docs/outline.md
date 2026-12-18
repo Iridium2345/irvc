@@ -47,10 +47,10 @@
 
 - 实时性能门禁（`bench --scenario realtime`，预算每 hop）：阶段口径 `cpu`、`hybrid`、`vulkan` 与跨 hop 流水线口径的记录数值见第 10 行；三者中只有 `cpu` 两口径在门禁内。
   - `hybrid` 实测（`taskset -c 0-11`，release，多次运行）：阶段 hop 89–98 ms（门禁 ≤90）、流水线 hop 82–86 ms（门禁 ≤50）。流水线 hop 由 CPU 前端墙钟决定：contentvec 单跑 40–45 ms、rmvpe 单跑 44–50 ms，同进程并发（共用一个 12 线程池）时各自变慢（contentvec 53 ms / rmvpe 64 ms）合计 ~82 ms；generator（Vulkan 47–50 ms）被前端盖住。把 contentvec（101 ms）或 rmvpe（69 ms）搬到 GPU 都更慢，故现有分工（前端 CPU + Generator Vulkan）里前端 CPU 是短板。
-  - 候选（未验证，按估计收益排序）：
-    1. 前端提交开销：每跳 457 次提交（contentvec 162 / rmvpe 295），空提交实测 47–56 µs → ~20 ms/跳。方向：减少提交次数（相邻算子合并进一次提交）或降低单次唤醒成本。
-    2. rmvpe 512→512 conv：31 次 × 0.505 ms = 15.7 ms（占 rmvpe conv 合计 38.2 ms 的 41%）；`n_pos=8` 只用 AVX-512 微瓦片 `nr=32` 的 1/4 宽度，权重 9.4 MB 流式读 31 次 ≈ 292 MB。方向：为窄 n 选更窄的瓦片。
-    3. contentvec MatMul（85 次 23 ms，`m=33` skinny）：读 B 带宽 11.5 GB/s（33×768×768）、14.5 GB/s（33×768×3072），DRAM 峰值 28–31 GB/s。方向：split-K 或重排 B 的遍历让 B 连续流式读。
+  - 候选（按估计收益上限排序，均未实施）：
+    1. 前端提交开销：hybrid bench 一轮（reps=1 → 2 跳）CPU 线程池共 1828 次提交、合计 257.6 ms（含实际计算），其中 <50 µs 的短提交 716 次合计 21.1 ms，即 ~10.5 ms/跳 是唤醒延迟主导的部分；按模型单跑（op_profile）：rmvpe T=64 483 次 / 84.2 ms（368 次短提交 6.8 ms），contentvec 1 s 295 次 / 27.6 ms（153 次 4.0 ms）。上限 ~10 ms/跳。方向：减少提交次数或降低单次唤醒成本。
+    2. contentvec MatMul（85 次 23 ms，`m=33` skinny）：实测 33×768×768 为 0.208 ms；流量模型 B 2.36 MB + A 0.10 MB×12 线程 = 3.58 MB → 17 GB/s（DRAM 峰值 28–31 GB/s），A 小得本就常驻 cache，带数多少不改变总流量。上限：按全带宽算只需 0.128 ms，每形状 -0.08 ms，×85 次 ≈ **7 ms**。方向：让 B 按行连续流式读（split-K 或重排 B 遍历）。
+    3. rmvpe 512→512 3×3 conv：共 31 个节点（经图统计核实），实测 0.505 ms × 31 = 15.7 ms（占 rmvpe conv 合计 38.2 ms 的 41%）；每节点权重 9.4 MB，31 节点不共享权重 → 权重流量 292 MB/跳，按 28 GB/s 下界 ~10.4 ms，实测 15.7 ms，离带宽下界只差 1.5 倍。微瓦片 `nr=32`/AVX-512：`n_pos=8` 时第二个 zmm 整段 mask 为 0 仍然发 FMA（只能用 8/32 通道）。上限估计 **~5 ms**（需为窄 n 增 `mr` 或单排一 zmm 的窄瓦片）。
     4. Vulkan generator 每轮 676 次 dispatch（激活折叠后）、547 道屏障，conv 是主要 GPU 时间（`conv` shader 内层已用 vec4 shared 加载，T=34 的 conv 吞吐 557–1286 GFLOP/s）；conv 网格受 workgroup 数限制（1 组 19 GFLOP/s、8 组 471、64 组 899），generator 多是 T=34 小通道只有 1–8 组，需缩小 64×64 瓦片。
     5. 逐元素链未融合（generator 130 对、rmvpe 57 对）。
     6. `Tensor` 的 `Reshape`/`Unsqueeze`/`Squeeze` 仍复制数据（contentvec Reshape ~0.8 ms）；消除需共享存储视图，属架构级改动。
