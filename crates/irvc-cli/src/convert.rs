@@ -36,7 +36,7 @@ struct ConvertArgs {
     output: Option<PathBuf>,
     model_dir: Option<PathBuf>,
     share_dir: Option<PathBuf>,
-    params: Option<PathBuf>,
+    config: Option<PathBuf>,
     backend: Option<String>,
     index_rate: Option<f32>,
     protect: Option<f32>,
@@ -61,7 +61,8 @@ fn parse_convert_args(args: &[String]) -> Result<ConvertArgs> {
             "--output" => out.output = Some(PathBuf::from(val()?)),
             "--model-dir" => out.model_dir = Some(PathBuf::from(val()?)),
             "--share-dir" => out.share_dir = Some(PathBuf::from(val()?)),
-            "--params" => out.params = Some(PathBuf::from(val()?)),
+            "--params" => return Err(Error::params("--params was replaced by --config <toml>")),
+            "--config" => out.config = Some(PathBuf::from(val()?)),
             "--backend" => out.backend = Some(val()?.clone()),
             "--index-rate" => out.index_rate = Some(parse_f32(val()?, key)?),
             "--protect" => out.protect = Some(parse_f32(val()?, key)?),
@@ -93,6 +94,12 @@ fn parse_u64(s: &str, key: &str) -> Result<u64> {
         .map_err(|_| Error::params(format!("bad value for {key}: {s}")))
 }
 
+fn default_config_path() -> PathBuf {
+    std::env::var("IRVC_V2_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("irvc-v2.toml"))
+}
+
 fn default_dir(env: &str, fallback: &str) -> PathBuf {
     std::env::var(env)
         .map(PathBuf::from)
@@ -122,22 +129,18 @@ pub(crate) fn run_convert(args: &[String]) -> Result<i32> {
         None => BackendChoice::Auto,
     };
     let vk = open_vulkan(choice)?;
-    let params_path = a
-        .params
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("fixtures/golden/params.json"));
-    let params = load_params(&params_path, &a)?;
-    let fixtures_dir = params_path
-        .parent()
-        .map(PathBuf::from)
-        .ok_or_else(|| Error::params("cannot derive fixtures dir from params path"))?;
+    let config_path = a.config.clone().unwrap_or_else(default_config_path);
+    let params = load_params(&config_path, &a)?;
+    let fixtures_dir = irvc_pipeline::fixtures_for(&config_path);
     let (sr, samples) = wav::read_wav(&input)?;
     let t0 = Instant::now();
-    let pipeline = OfflinePipeline::load(&model_dir, &share_dir, &fixtures_dir, params)?;
+    let pipeline = OfflinePipeline::load(&model_dir, &share_dir, &fixtures_dir, params.clone())?;
     let cpu = CpuBackend;
     let (resolved, backends) = resolved_backends(choice, &cpu, vk.as_ref())?;
     let result = pipeline.convert(&backends, sr, &samples)?;
-    wav::write_wav_f32(&output, result.sample_rate, &result.samples)?;
+    let bytes =
+        irvc_pipeline::export::encode(params.export_format, result.sample_rate, &result.samples)?;
+    std::fs::write(&output, &bytes).map_err(|e| Error::io(format!("{}: {e}", output.display())))?;
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let audio_secs = result.samples.len() as f64 / result.sample_rate as f64;
     let rtf = total_ms / 1000.0 / audio_secs;

@@ -1,0 +1,20 @@
+# Iridium RVC v2 offline inference configuration.
+pitch = 0
+f0_method = "rmvpe"
+sample_rate = 40000
+index_rate = 0.75
+protect = 0.33
+rms_mix_rate = 0.25
+filter_radius = 3
+rnd_seed = 42
+highpass = true
+f0_autotune = false
+f0_autotune_strength = 1.0
+proposed_pitch = false
+proposed_pitch_threshold = 155.0
+clean_audio = false
+clean_strength = 0.5
+post_process = false
+resample_sr = 0
+export_format = "WAV"
+sid = 0

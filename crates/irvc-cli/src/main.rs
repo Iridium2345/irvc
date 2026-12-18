@@ -19,7 +19,7 @@ fn main() {
         "bench" => bench::run_bench(rest),
         "--help" | "-h" => {
             eprintln!(
-                "{USAGE}\n  convert --input <wav> --output <wav> [--model-dir <dir>] [--share-dir <dir>] [--params <json>] [--backend cpu|vulkan|hybrid|auto] [--index-rate <f32>] [--protect <f32>] [--pitch <i32>] [--rms-mix-rate <f32>] [--filter-radius <u32>] [--rnd-seed <u64>]\n  bench [--model-dir <dir>] [--share-dir <dir>] [--backend cpu|vulkan|hybrid|auto] [--window-samples <n>] [--frames <T>] [--reps <n>]"
+                "{USAGE}\n  convert --input <wav> --output <wav> [--model-dir <dir>] [--share-dir <dir>] [--config <toml>] [--backend cpu|vulkan|hybrid|auto] [--index-rate <f32>] [--protect <f32>] [--pitch <i32>] [--rms-mix-rate <f32>] [--filter-radius <u32>] [--rnd-seed <u64>]\n  bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>] [--backend cpu|vulkan|hybrid|auto] [--window-samples <n>] [--frames <T>] [--reps <n>]"
             );
             Ok(0)
         }

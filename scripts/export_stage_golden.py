@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -24,8 +25,10 @@ def main() -> int:
         print(f"import failed: {e}", file=sys.stderr)
         return 1
 
-    params_path = FIXTURES / "params.json"
-    params = json.loads(params_path.read_text(encoding="utf-8"))
+    params_path = Path(__file__).resolve().parents[1] / "irvc-v2.toml"
+    params = tomllib.loads(params_path.read_text(encoding="utf-8"))
+    highpass = bool(params.get("highpass", True))
+    sos = signal.butter(5, 48, btype="high", fs=16000, output="sos")
     input_wav = FIXTURES / "test_input.wav"
     if not input_wav.is_file():
         input_wav = E2E / "test_input.wav"
@@ -53,11 +56,18 @@ def main() -> int:
         t_pad = rvc.t_pad_main_sr
         wav_padded = np.pad(wav_main, (t_pad, t_pad), mode="reflect")
         wav16k = librosa.resample(wav_main, orig_sr=sr, target_sr=16000, res_type="soxr_vhq")
+        if highpass:
+            wav16k = np.ascontiguousarray(signal.sosfiltfilt(sos, wav16k))
         wav16k_padded = np.pad(wav16k, (rvc.t_pad_hubert_sr, rvc.t_pad_hubert_sr), mode="reflect")
 
         pitch_len = wav_padded.shape[0] // rvc.f0_hop_size
         f0_pred = get_f0_predictor("rmvpe", hop_length=rvc.f0_hop_size, sampling_rate=sr, device="cpu")
-        pitchf = f0_pred.compute_f0(wav=wav_padded, p_len=pitch_len, orig_sr=sr)
+        wav16k_pad = librosa.resample(
+            wav_padded, orig_sr=sr, target_sr=16000, res_type="soxr_vhq"
+        )
+        if highpass:
+            wav16k_pad = np.ascontiguousarray(signal.sosfiltfilt(sos, wav16k_pad))
+        pitchf = f0_pred.compute_f0(wav=wav16k_pad, p_len=pitch_len, orig_sr=16000)
         pitchf = pitchf * (2 ** (params.get("pitch", 0) / 12))
         f0_min, f0_max = 50, 1100
         f0_mel_min = 1127 * np.log(1 + f0_min / 700)

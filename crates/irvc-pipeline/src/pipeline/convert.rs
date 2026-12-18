@@ -45,21 +45,11 @@ impl OfflinePipeline {
         align_lengths(t_len, self.meta.feature_dim, &mut pitch, &mut pitchf)?;
         let index_ms = self.apply_index(&mut feats, t_len)?;
         self.protect_rows(&mut feats, t_len, &pitchf)?;
+        let (audio_padded, generator_ms) =
+            self.generator_stage(backends.generator, &feats, &pitch, &pitchf, t_len)?;
         let t = Instant::now();
-        let rnd = self.draw_rnd(t_len)?;
-        let inputs = GeneratorInputs {
-            feats: &feats,
-            pitch: &pitch,
-            pitchf: &pitchf,
-            rnd: &rnd,
-            t_len,
-        };
-        let audio_padded = self.run_generator(backends.generator, &inputs)?;
-        let generator_ms = ms_since(t);
-        let t = Instant::now();
-        let mut out = trim_output(&audio_padded, pad_main, original_length)?;
-        post::change_rms(&wav_main, &mut out, sr, self.params.rms_mix_rate);
-        post::peak_normalize(&mut out);
+        let (out, out_sr) =
+            self.finish_audio(&wav_main, sr, pad_main, original_length, &audio_padded)?;
         let post_ms = ms_since(t);
         let total_ms = ms_since(t_all);
         let stage_ms = vec![
@@ -69,7 +59,63 @@ impl OfflinePipeline {
             ("generator".to_string(), generator_ms),
             ("post".to_string(), post_ms),
         ];
-        Ok(build_result(sr, out, total_ms, original_length, stage_ms))
+        Ok(build_result(
+            out_sr,
+            out,
+            total_ms,
+            original_length,
+            stage_ms,
+        ))
+    }
+
+    /// Draw the noise and run the generator stage; returns its output and ms.
+    fn generator_stage(
+        &self,
+        backend: &dyn irvc_backend::Backend,
+        feats: &[f32],
+        pitch: &[i64],
+        pitchf: &[f32],
+        t_len: usize,
+    ) -> Result<(Vec<f32>, f64)> {
+        let t = Instant::now();
+        let rnd = self.draw_rnd(t_len)?;
+        let inputs = GeneratorInputs {
+            feats,
+            pitch,
+            pitchf,
+            rnd: &rnd,
+            t_len,
+        };
+        let audio = self.run_generator(backend, &inputs)?;
+        Ok((audio, ms_since(t)))
+    }
+
+    /// Trim the padded generator output and apply the post chain: RMS mix,
+    /// optional denoise, optional effects, optional output resample, peak
+    /// normalisation.
+    fn finish_audio(
+        &self,
+        wav_main: &[f32],
+        sr: u32,
+        pad_main: usize,
+        original_length: usize,
+        audio_padded: &[f32],
+    ) -> Result<(Vec<f32>, u32)> {
+        let mut out = trim_output(audio_padded, pad_main, original_length)?;
+        post::change_rms(wav_main, &mut out, sr, self.params.rms_mix_rate);
+        if self.params.clean_audio {
+            out = crate::denoise::spectral_gate(&out, sr, self.params.clean_strength);
+        }
+        if self.params.post_process {
+            crate::post_fx::apply(&mut out, sr, &self.params.post);
+        }
+        let mut out_sr = sr;
+        if self.params.resample_sr > 0 && self.params.resample_sr != sr {
+            out = resample::resample(&out, sr, self.params.resample_sr)?;
+            out_sr = self.params.resample_sr;
+        }
+        post::peak_normalize(&mut out);
+        Ok((out, out_sr))
     }
 
     fn run_front(

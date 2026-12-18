@@ -88,12 +88,9 @@ fn bench_pipeline(
     f0_b: &dyn Backend,
     gen_b: &dyn Backend,
 ) -> Result<f64> {
-    let params = Params::from_file(&opts.params)?;
-    let fixtures = opts
-        .params
-        .parent()
-        .ok_or_else(|| Error::params("params path has no parent directory"))?;
-    let pipe = OfflinePipeline::load(&opts.model_dir, &opts.share_dir, fixtures, params)?;
+    let params = Params::from_file(&opts.config)?;
+    let fixtures = irvc_pipeline::fixtures_for(&opts.config);
+    let pipe = OfflinePipeline::load(&opts.model_dir, &opts.share_dir, &fixtures, params)?;
     let backends = StageBackends {
         features: cv_b,
         f0: f0_b,

@@ -42,10 +42,10 @@
 
 ### 完整离线推理管线（2026-12-19 提案，已拍板）
 
-- **DC 阻断**：16 kHz 域对送 ContentVec 与 RMVPE 的音频施加 5 阶 48 Hz Butterworth 高通（Applio `signal.filtfilt(butter(5, 48, 'high', fs=16000))` 的 `sosfiltfilt` 语义），默认开；`highpass = false` 关闭。与 `fixtures/golden/highpass_filtfilt_16k.npy` 的 parity 测试确定实现一致。
+- **DC 阻断**：16 kHz 域对送 ContentVec 与 RMVPE 的音频施加 5 阶 48 Hz Butterworth 高通（Applio `signal.filtfilt(butter(5, 48, 'high', fs=16000))` 的 `sosfiltfilt` 语义），默认开；`highpass = false` 关闭。与 `fixtures/golden/highpass_filtfilt_16k.npy` 的 parity 测试确定实现一致。输入不足 `3*(2*3+1-1)=18` 个样本时显式报错（同 scipy 的 padlen 拒绝）。
 - **golden 重新导出**：参考链（`scripts/export_wav_golden.py`、`export_stage_golden.py`）同步加入高通后重新导出 golden 夹具；质量门禁按新夹具重新测量与登记。`highpass=false` 时的输出与旧夹具仍应等价。
-- **配置完全改为 TOML**：`--config <toml>`（默认 `irvc-v2.toml`）是唯一配置文件，不再读取 JSON；CLI 参数仍可覆盖配置。配置只描述推理，不含训练字段。
-- **补齐 Applio 参数，全部接入（每项独立可关）**：`highpass`（默认开）、`f0_autotune` / `f0_autotune_strength`（把 F0 吸附到最近音名，按强度线性混合）、`proposed_pitch` / `proposed_pitch_threshold`（低于阈值的帧按阈值上移）、`clean_audio` / `clean_strength`（降噪）、`post_process`（效果链：reverb / limiter / compressor / gain / delay 等最常用几项）、`resample_sr`（输出重采样到指定采样率，>0 且 ≥16000 时生效）、`export_format`（WAV/MP3/FLAC 转码）、`sid`（多说话人 id；单人模型接受但无影响）。除 `highpass` 外默认全部关，不打开时输出与参考一致。
+- **配置完全改为 TOML**：`--config <toml>`（默认仓根 `irvc-v2.toml`，唯一配置文件）是唯一配置入口，不再读取 JSON；CLI 参数（pitch/index_rate/protect/rms_mix_rate/filter_radius/rnd_seed）仍可覆盖配置。配置只描述推理，不含训练字段。解析严格：`[table]` 头、重复键、非有限浮点、未知键、错类型、整数溢出、越界/负值 `sid` 均显式报错；`post_<效果> = true` 而未开 `post_process` 也报错。
+- **补齐 Applio 参数，全部接入（每项独立可关）**：`highpass`（默认开）、`f0_autotune` / `f0_autotune_strength`（把 F0 吸附到最近音名，按强度线性混合；音名表为 Applio `note_dict` 的 54 个音 G1..C6）、`proposed_pitch` / `proposed_pitch_threshold`（valid f0 插值中位数算出 up_key，clamp ±12 半音后乘以唱高）、`clean_audio` / `clean_strength`（谱门限降噪）、`post_process`（效果链：reverb / limiter / compressor / gain / delay，各效果另有 `post_<效果>` 开关）、`resample_sr`（输出重采样到指定采样率，>0 且 ≥16000 时生效）、`export_format`（WAV/MP3/FLAC 转码；MP3 不支持的非标准采样率先重采样到 48 kHz）、`sid`（说话人 id，写入 generator 的 `ds` 输入；必须 ≥ 0，超出模型说话人数时在模型处显式报错）。除 `highpass` 外默认全部关，不打开时输出与参考一致。
 - **范围**：本轮只做离线管线的补全与可调；**实时（里程碑 2）留到下一轮**。`split_audio`（按静音切分）不做。
 - **质量不变量**：开启任何参数后，同一输入、同一种子在同一后端上仍 bitwise 确定；同一阶段在后端间仍 B1 阈值内一致；所有参数非法值显式报错（范围/类型），不静默回退。
 
@@ -117,7 +117,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
 - `Error` 枚举：覆盖 IO、参数、模型加载、维度、后端不可用、推理失败，全部通过 `Result` 返回。
 
 ## 不变量
-- 输出长度与输入在目标采样率下的长度完全一致。
+- 输出长度与输入在输出采样率下的长度一致；输出采样率 = `resample_sr`（>0 时）否则 `sample_rate`；按 `export_format` 写 WAV（f32）/ FLAC / MP3。
 - 同一输入、同一参数、同一种子：`cpu` 多次运行结果 bitwise 相同；`vulkan` 多次运行在质量门禁阈值内一致。
 - 后端之间在同一阶段输出在 B1 阈值内一致。
 - 错误只沿返回值传播，不吞掉、不静默默认值。

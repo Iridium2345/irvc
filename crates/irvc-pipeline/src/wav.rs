@@ -92,8 +92,8 @@ fn decode_samples(format: u16, bits: u16, channels: u16, body: &[u8]) -> Result<
     Ok(frames)
 }
 
-/// Write mono float32 WAV.
-pub fn write_wav_f32(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
+/// Encode mono float32 samples as a 32-bit float WAV byte stream.
+pub fn encode_wav_f32(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
     let data_len = samples.len() * 4;
     let mut out = Vec::with_capacity(44 + data_len);
     out.extend_from_slice(b"RIFF");
@@ -112,5 +112,11 @@ pub fn write_wav_f32(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<(
     for s in samples {
         out.extend_from_slice(&s.to_le_bytes());
     }
+    out
+}
+
+/// Write mono float32 WAV.
+pub fn write_wav_f32(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
+    let out = encode_wav_f32(sample_rate, samples);
     std::fs::write(path, &out).map_err(|e| Error::io(format!("{}: {e}", path.display())))
 }

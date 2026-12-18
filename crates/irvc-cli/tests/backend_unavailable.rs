@@ -29,8 +29,8 @@ fn convert_args(backend: &str, output: &str) -> Vec<String> {
         "/nonexistent/model-dir".into(),
         "--share-dir".into(),
         "/nonexistent/share-dir".into(),
-        "--params".into(),
-        fixture("params.json").display().to_string(),
+        "--config".into(),
+        fixture("../../irvc-v2.toml").display().to_string(),
         "--backend".into(),
         backend.into(),
     ]

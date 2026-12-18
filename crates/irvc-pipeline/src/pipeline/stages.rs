@@ -32,6 +32,11 @@ impl OfflinePipeline {
     ) -> Result<Vec<f32>> {
         let sr_u32 = sr;
         let wav16 = resample::resample(wav_main, sr_u32, HUBERT_SR)?;
+        let wav16 = if self.params.highpass {
+            audio::highpass_16k(&wav16)?
+        } else {
+            wav16
+        };
         let pad16 = HUBERT_SR as usize * pad_seconds;
         let wav16p = audio::reflect_pad(&wav16, pad16, pad16);
         let n = wav16p.len();
@@ -72,6 +77,11 @@ impl OfflinePipeline {
         let pad_main = sr as usize * pad_seconds;
         let wav_padded = audio::reflect_pad(wav_main, pad_main, pad_main);
         let wav16 = resample::resample(&wav_padded, sr, HUBERT_SR)?;
+        let wav16 = if self.params.highpass {
+            audio::highpass_16k(&wav16)?
+        } else {
+            wav16
+        };
         let (mel_buf, n_frames) = mel::log_mel(&wav16, &self.mel_basis)?;
         let raw_f0 = f0::run_rmvpe(&self.rmvpe, backend, &mel_buf, n_frames)?;
         let hop = F0_HOP_16K * sr as usize / HUBERT_SR as usize;
@@ -80,10 +90,20 @@ impl OfflinePipeline {
         if self.params.filter_radius >= 3 {
             pitchf = f0::median_filter(&pitchf, self.params.filter_radius);
         }
-        let mult = 2.0f64.powf(self.params.pitch as f64 / 12.0) as f32;
-        if mult != 1.0 {
-            for v in pitchf.iter_mut() {
-                *v *= mult;
+        if self.params.f0_autotune {
+            pitchf = f0::autotune_f0(&pitchf, self.params.f0_autotune_strength);
+        } else {
+            let shift = if self.params.proposed_pitch {
+                let up = f0::proposed_pitch_up_key(&pitchf, self.params.proposed_pitch_threshold);
+                self.params.pitch + up
+            } else {
+                self.params.pitch
+            };
+            let mult = 2.0f64.powf(shift as f64 / 12.0) as f32;
+            if mult != 1.0 {
+                for v in pitchf.iter_mut() {
+                    *v *= mult;
+                }
             }
         }
         let pitch = f0::quantize_pitch(&pitchf, 0);
@@ -151,7 +171,10 @@ impl OfflinePipeline {
             "pitchf".to_string(),
             Tensor::new_f32(vec![1, t_len], inp.pitchf.to_vec())?,
         );
-        feeds.insert("ds".to_string(), Tensor::new_i64(vec![1], vec![0])?);
+        feeds.insert(
+            "ds".to_string(),
+            Tensor::new_i64(vec![1], vec![self.params.sid])?,
+        );
         feeds.insert(
             "rnd".to_string(),
             Tensor::new_f32(vec![1, 192, t_len], inp.rnd.to_vec())?,

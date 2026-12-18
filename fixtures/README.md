@@ -13,7 +13,7 @@
 | `golden/stage_meta.json` | 阶段元数据 |
 | `golden/linxi_onnx_test.wav` | 全链 golden（`scripts/export_wav_golden.py`，float32 WAV） |
 | `golden/rnd.npy` | 生成器 `rnd` 张量（与 `rnd_seed` 对齐） |
-| `golden/params.json` | 推理参数快照（含 `protect`, `rms_mix_rate`, `rnd_seed`） |
+| `golden/irvc-v2.toml` | 推理配置快照（唯一配置文件，含 `protect`, `rms_mix_rate`, `rnd_seed`, `highpass` 等） |
 
 同步命令：
 

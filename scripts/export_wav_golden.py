@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import json
 import sys
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -24,11 +24,13 @@ def main() -> int:
         print(f"import failed: {e}", file=sys.stderr)
         return 1
 
-    params_path = FIXTURES / "params.json"
+    params_path = Path(__file__).resolve().parents[1] / "irvc-v2.toml"
     if not params_path.is_file():
         print(f"missing {params_path}", file=sys.stderr)
         return 1
-    params = json.loads(params_path.read_text(encoding="utf-8"))
+    params = tomllib.loads(params_path.read_text(encoding="utf-8"))
+    highpass = bool(params.get("highpass", True))
+    sos = signal.butter(5, 48, btype="high", fs=16000, output="sos")
 
     input_wav = FIXTURES / "test_input.wav"
     if not input_wav.is_file():
@@ -60,6 +62,8 @@ def main() -> int:
         original_length = len(wav_main_sr)
         wav_padded_main = np.pad(wav_main_sr, (rvc.t_pad_main_sr, rvc.t_pad_main_sr), mode="reflect")
         wav16k_orig = librosa.resample(wav_main_sr, orig_sr=sr, target_sr=16000, res_type="soxr_vhq")
+        if highpass:
+            wav16k_orig = np.ascontiguousarray(signal.sosfiltfilt(sos, wav16k_orig))
         wav16k_padded = np.pad(wav16k_orig, (rvc.t_pad_hubert_sr, rvc.t_pad_hubert_sr), mode="reflect")
 
         pitch_len = wav_padded_main.shape[0] // rvc.f0_hop_size
@@ -67,7 +71,12 @@ def main() -> int:
         f0_pred = get_f0_predictor(
             f0_method, hop_length=rvc.f0_hop_size, sampling_rate=sr, device="cpu"
         )
-        pitchf = f0_pred.compute_f0(wav=wav_padded_main, p_len=pitch_len, orig_sr=sr)
+        wav16k_pad = librosa.resample(
+            wav_padded_main, orig_sr=sr, target_sr=16000, res_type="soxr_vhq"
+        )
+        if highpass:
+            wav16k_pad = np.ascontiguousarray(signal.sosfiltfilt(sos, wav16k_pad))
+        pitchf = f0_pred.compute_f0(wav=wav16k_pad, p_len=pitch_len, orig_sr=16000)
 
         filter_radius = int(params.get("filter_radius", 3))
         if filter_radius >= 3:

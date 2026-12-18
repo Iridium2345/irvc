@@ -1,8 +1,160 @@
-//! Minimal `model.toml` reader (flat top-level keys only).
+//! Flat TOML reader shared by the inference config and `model.toml`.
 
 use std::path::Path;
 
 use irvc_core::{Error, Result};
+
+/// One scalar value of a flat TOML document.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Value {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+impl Value {
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::Str(_) => "string",
+            Self::Int(_) => "integer",
+            Self::Float(_) => "float",
+            Self::Bool(_) => "boolean",
+        }
+    }
+}
+
+/// Parse a flat inference config: `key = value` scalars only. Table headers,
+/// duplicate keys and non-finite floats are rejected with an explicit error.
+pub(crate) fn parse_flat(text: &str) -> Result<Vec<(String, Value)>> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            return Err(Error::params(format!(
+                "config: tables are not supported (`{line}`); use flat `key = value` lines"
+            )));
+        }
+        let (key, value) = parse_line(line)?;
+        if out.iter().any(|(k, _)| *k == key) {
+            return Err(Error::params(format!("config: duplicate key `{key}`")));
+        }
+        out.push((key, value));
+    }
+    Ok(out)
+}
+
+/// Parse the top-level scalar keys of a `model.toml` (`[table]` starts are
+/// skipped along with everything after them, as only top-level keys are used).
+pub(crate) fn parse_top_level(text: &str) -> Result<Vec<(String, Value)>> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        out.push(parse_line(line)?);
+    }
+    Ok(out)
+}
+
+fn parse_line(line: &str) -> Result<(String, Value)> {
+    let (k, v) = line
+        .split_once('=')
+        .ok_or_else(|| Error::parse(format!("config: bad line `{line}`")))?;
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(Error::parse(format!("config: empty key in `{line}`")));
+    }
+    Ok((key.to_string(), parse_value(v.trim(), key)?))
+}
+
+/// Strip a `#` comment outside of a quoted string.
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    for (i, ch) in line.char_indices() {
+        match ch {
+            '"' => in_str = !in_str,
+            '#' if !in_str => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_value(raw: &str, key: &str) -> Result<Value> {
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Ok(Value::Str(inner.to_string()));
+    }
+    match raw {
+        "true" => return Ok(Value::Bool(true)),
+        "false" => return Ok(Value::Bool(false)),
+        _ => {}
+    }
+    if let Ok(i) = raw.parse::<i64>() {
+        return Ok(Value::Int(i));
+    }
+    if let Ok(f) = raw.parse::<f64>() {
+        if !f.is_finite() {
+            return Err(Error::params(format!(
+                "config key `{key}`: non-finite float `{raw}`"
+            )));
+        }
+        return Ok(Value::Float(f));
+    }
+    Err(Error::params(format!(
+        "config key `{key}`: unreadable value `{raw}`"
+    )))
+}
+
+impl Value {
+    pub(crate) fn into_bool(self, key: &str) -> Result<bool> {
+        match self {
+            Self::Bool(v) => Ok(v),
+            other => Err(Error::params(format!(
+                "config key `{key}` expects a boolean, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    pub(crate) fn into_i64(self, key: &str) -> Result<i64> {
+        match self {
+            Self::Int(v) => Ok(v),
+            other => Err(Error::params(format!(
+                "config key `{key}` expects an integer, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    pub(crate) fn into_f32(self, key: &str) -> Result<f32> {
+        match self {
+            Self::Float(v) => Ok(v as f32),
+            Self::Int(v) => Ok(v as f32),
+            other => Err(Error::params(format!(
+                "config key `{key}` expects a number, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    pub(crate) fn into_string(self, key: &str) -> Result<String> {
+        match self {
+            Self::Str(v) => Ok(v),
+            other => Err(Error::params(format!(
+                "config key `{key}` expects a string, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+}
 
 /// Model package metadata from `model.toml` (flat top-level keys only).
 #[derive(Debug, Clone)]
@@ -25,22 +177,41 @@ impl ModelMeta {
 
     pub fn from_toml(text: &str) -> Result<Self> {
         let top = parse_top_level(text)?;
-        let get = |key: &str| top.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        let req = |key: &str| -> Result<&str> {
-            get(key).ok_or_else(|| Error::model(format!("model.toml missing `{key}`")))
+        let get = |key: &str| top.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let req_str = |key: &str| -> Result<String> {
+            let v = get(key).ok_or_else(|| Error::model(format!("model.toml missing `{key}`")))?;
+            v.into_string(key)
+                .map_err(|e| Error::model(format!("model.toml: {e}")))
         };
-        let name = req("name")?.to_string();
-        let sample_rate: u32 = req("sample_rate")?
-            .parse()
-            .map_err(|_| Error::model("model.toml `sample_rate` is not an integer"))?;
-        let feature_dim: usize = get("feature_dim")
-            .unwrap_or("768")
-            .parse()
-            .map_err(|_| Error::model("model.toml `feature_dim` is not an integer"))?;
-        let model_path = req("model_path")?.to_string();
-        let index_path = parse_index_path(get("index_path"))?;
-        let embedder_method = get("embedder_method").unwrap_or("contentvec").to_string();
-        let f0_method = get("f0_method").unwrap_or("rmvpe").to_string();
+        let name = req_str("name")?;
+        let sample_rate = to_u32(required(&get, "sample_rate")?, "sample_rate")?;
+        let feature_dim = match get("feature_dim") {
+            Some(v) => to_u32(v, "feature_dim")? as usize,
+            None => 768,
+        };
+        let model_path = req_str("model_path")?;
+        let index_path = match get("index_path") {
+            None => None,
+            Some(Value::Str(s)) if s.is_empty() => {
+                return Err(Error::model(
+                    "model.toml `index_path = \"\"` is invalid; omit the field for no index",
+                ));
+            }
+            Some(Value::Str(s)) => Some(s),
+            Some(_) => return Err(Error::model("model.toml `index_path` must be a string")),
+        };
+        let embedder_method = match get("embedder_method") {
+            Some(v) => v
+                .into_string("embedder_method")
+                .map_err(|e| Error::model(format!("model.toml: {e}")))?,
+            None => "contentvec".to_string(),
+        };
+        let f0_method = match get("f0_method") {
+            Some(v) => v
+                .into_string("f0_method")
+                .map_err(|e| Error::model(format!("model.toml: {e}")))?,
+            None => "rmvpe".to_string(),
+        };
         Ok(Self {
             name,
             sample_rate,
@@ -53,35 +224,13 @@ impl ModelMeta {
     }
 }
 
-fn parse_top_level(text: &str) -> Result<Vec<(String, String)>> {
-    let mut top = Vec::new();
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with('[') {
-            if line.starts_with('[') {
-                break; // only top-level keys are used
-            }
-            continue;
-        }
-        let (k, v) = line
-            .split_once('=')
-            .ok_or_else(|| Error::parse(format!("model.toml: bad line `{line}`")))?;
-        let key = k.trim().to_string();
-        let mut val = v.trim().to_string();
-        if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
-            val = val[1..val.len() - 1].to_string();
-        }
-        top.push((key, val));
-    }
-    Ok(top)
+fn required(get: &impl Fn(&str) -> Option<Value>, key: &str) -> Result<Value> {
+    get(key).ok_or_else(|| Error::model(format!("model.toml missing `{key}`")))
 }
 
-fn parse_index_path(raw: Option<&str>) -> Result<Option<String>> {
-    match raw {
-        None => Ok(None),
-        Some("") => Err(Error::model(
-            "model.toml `index_path = \"\"` is invalid; omit the field for no index",
-        )),
-        Some(v) => Ok(Some(v.to_string())),
-    }
+fn to_u32(v: Value, key: &str) -> Result<u32> {
+    let n = v
+        .into_i64(key)
+        .map_err(|e| Error::model(format!("model.toml: {e}")))?;
+    u32::try_from(n).map_err(|_| Error::model(format!("model.toml `{key}` out of range")))
 }

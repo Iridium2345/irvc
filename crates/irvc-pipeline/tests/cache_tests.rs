@@ -220,8 +220,8 @@ fn pipeline_load_reuses_cached_artifacts() {
     }
     let _g = lock();
     clear_caches();
-    let params = irvc_pipeline::config::Params::from_file(&fixtures_dir().join("params.json"))
-        .expect("params");
+    let params =
+        irvc_pipeline::config::Params::from_file(&irvc_pipeline::config_path()).expect("config");
     let p1 = irvc_pipeline::pipeline::OfflinePipeline::load(
         &model_dir(),
         &share_dir(),

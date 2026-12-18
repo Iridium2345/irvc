@@ -1,0 +1,130 @@
+//! Parameter validation for the TOML config.
+
+use irvc_core::{Error, Result};
+
+use super::Params;
+use crate::post_fx::PostFx;
+
+pub(super) fn validate_extra(p: &Params) -> Result<()> {
+    if !(0.0..=1.0).contains(&p.f0_autotune_strength) {
+        return Err(Error::params(format!(
+            "f0_autotune_strength {} out of [0,1]",
+            p.f0_autotune_strength
+        )));
+    }
+    if !(p.proposed_pitch_threshold > 0.0 && p.proposed_pitch_threshold.is_finite()) {
+        return Err(Error::params(format!(
+            "proposed_pitch_threshold {} must be > 0",
+            p.proposed_pitch_threshold
+        )));
+    }
+    if !(0.0..=1.0).contains(&p.clean_strength) {
+        return Err(Error::params(format!(
+            "clean_strength {} out of [0,1]",
+            p.clean_strength
+        )));
+    }
+    if p.resample_sr != 0 && p.resample_sr < 16000 {
+        return Err(Error::params(format!(
+            "resample_sr {} must be 0 or >= 16000",
+            p.resample_sr
+        )));
+    }
+    if p.sid < 0 {
+        return Err(Error::params(format!("sid {} must be >= 0", p.sid)));
+    }
+    Ok(())
+}
+
+fn unit(value: f32, name: &str) -> Result<()> {
+    if (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(Error::params(format!("{name} {value} out of [0,1]")))
+    }
+}
+
+fn validate_reverb(fx: &PostFx) -> Result<()> {
+    if let Some(r) = &fx.reverb {
+        unit(r.room_size, "post_reverb_room_size")?;
+        unit(r.damping, "post_reverb_damping")?;
+        unit(r.wet_level, "post_reverb_wet_level")?;
+        unit(r.dry_level, "post_reverb_dry_level")?;
+        unit(r.width, "post_reverb_width")?;
+    }
+    Ok(())
+}
+
+fn validate_limiter_gain(fx: &PostFx) -> Result<()> {
+    if let Some(l) = &fx.limiter {
+        if !l.threshold_db.is_finite() {
+            return Err(Error::params("post_limiter_threshold_db must be finite"));
+        }
+        if l.release_ms < 0.0 || !l.release_ms.is_finite() {
+            return Err(Error::params(format!(
+                "post_limiter_release_ms {} must be >= 0",
+                l.release_ms
+            )));
+        }
+    }
+    if let Some(db) = fx.gain_db
+        && !db.is_finite()
+    {
+        return Err(Error::params("post_gain_db must be finite"));
+    }
+    Ok(())
+}
+
+fn validate_dynamics(fx: &PostFx) -> Result<()> {
+    if let Some(c) = &fx.compressor {
+        if !c.threshold_db.is_finite() {
+            return Err(Error::params("post_compressor_threshold_db must be finite"));
+        }
+        if c.ratio < 1.0 || !c.ratio.is_finite() {
+            return Err(Error::params(format!(
+                "post_compressor_ratio {} must be >= 1",
+                c.ratio
+            )));
+        }
+        if c.attack_ms < 0.0 || c.release_ms < 0.0 {
+            return Err(Error::params(
+                "post_compressor attack_ms/release_ms must be >= 0",
+            ));
+        }
+    }
+    if let Some(d) = &fx.delay {
+        if d.delay_seconds < 0.0 || !d.delay_seconds.is_finite() {
+            return Err(Error::params("post_delay_seconds must be >= 0"));
+        }
+        unit(d.feedback, "post_delay_feedback")?;
+        unit(d.mix, "post_delay_mix")?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_fx(fx: &PostFx) -> Result<()> {
+    validate_reverb(fx)?;
+    validate_limiter_gain(fx)?;
+    validate_dynamics(fx)
+}
+
+impl Params {
+    pub(super) fn validate(&self) -> Result<()> {
+        unit(self.index_rate, "index_rate")?;
+        unit(self.protect, "protect")?;
+        unit(self.rms_mix_rate, "rms_mix_rate")?;
+        if self.filter_radius >= 3 && self.filter_radius.is_multiple_of(2) {
+            return Err(Error::params(format!(
+                "filter_radius {} must be odd when >= 3",
+                self.filter_radius
+            )));
+        }
+        if self.f0_method != "rmvpe" {
+            return Err(Error::params(format!(
+                "unsupported f0_method `{}` (only rmvpe)",
+                self.f0_method
+            )));
+        }
+        Ok(())
+    }
+}

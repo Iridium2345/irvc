@@ -122,6 +122,54 @@ pub fn median_filter(x: &[f32], radius: usize) -> Vec<f32> {
     out
 }
 
+/// Applio `autotune_f0` lives in [`crate::autotune`]; re-exported here.
+pub use crate::autotune::autotune_f0;
+
+/// Applio `proposed_pitch` semitone offset: median of the unvoiced-interpolated
+/// F0 compared with `threshold`, rounded and clamped to ±12.
+pub fn proposed_pitch_up_key(f0: &[f32], threshold: f32) -> i32 {
+    let valid: Vec<usize> = f0
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v > 0.0)
+        .map(|(i, _)| i)
+        .collect();
+    if valid.len() < 2 {
+        return 0;
+    }
+    let mut vals = interp_over(f0, &valid);
+    vals.sort_by(f32::total_cmp);
+    let n = vals.len();
+    let median = if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    };
+    if median <= 0.0 || median.is_nan() {
+        return 0;
+    }
+    let key = (12.0 * (threshold as f64 / median as f64).log2()).round_ties_even();
+    key.clamp(-12.0, 12.0) as i32
+}
+
+/// Linear interpolation over the voiced indices, clamping outside them
+/// (`numpy.interp` over `valid_f0`).
+fn interp_over(f0: &[f32], valid: &[usize]) -> Vec<f32> {
+    let mut out = vec![f0[valid[0]]; f0.len()];
+    for w in valid.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        for (k, v) in out[a..b].iter_mut().enumerate() {
+            let t = k as f32 / (b - a) as f32;
+            *v = f0[a] + (f0[b] - f0[a]) * t;
+        }
+    }
+    let last = *valid.last().unwrap_or(&0);
+    for v in out.iter_mut().skip(last) {
+        *v = f0[last];
+    }
+    out
+}
+
 /// Apply semitone shift and quantize F0 into pitch bins [1, 255].
 pub fn quantize_pitch(pitchf: &[f32], pitch_shift: i32) -> Vec<i64> {
     let mult = (2.0f64).powf(pitch_shift as f64 / 12.0) as f32;

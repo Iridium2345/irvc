@@ -1,7 +1,8 @@
-//! Offline parameters (`params.json`) and model metadata (`model.toml`) parsing.
+//! Offline inference parameters (TOML config) and model metadata (`model.toml`).
 
-mod json;
+mod keys;
 mod toml;
+mod validate;
 
 pub use toml::ModelMeta;
 
@@ -9,7 +10,13 @@ use std::path::Path;
 
 use irvc_core::{Error, Result};
 
-/// Offline conversion parameters (fixtures/golden/params.json schema).
+use crate::export::ExportFormat;
+use crate::post_fx::PostFx;
+
+use keys::{FxOn, default_fx, set_core, set_post};
+use validate::{validate_extra, validate_fx};
+
+/// Offline conversion parameters (`irvc-v2.toml` schema).
 #[derive(Debug, Clone)]
 pub struct Params {
     pub pitch: i32,
@@ -20,92 +27,85 @@ pub struct Params {
     pub rms_mix_rate: f32,
     pub filter_radius: usize,
     pub rnd_seed: u64,
+    pub highpass: bool,
+    pub f0_autotune: bool,
+    pub f0_autotune_strength: f32,
+    pub proposed_pitch: bool,
+    pub proposed_pitch_threshold: f32,
+    pub clean_audio: bool,
+    pub clean_strength: f32,
+    pub post_process: bool,
+    pub post: PostFx,
+    pub resample_sr: u32,
+    pub export_format: ExportFormat,
+    pub sid: i64,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            pitch: 0,
+            index_rate: 0.75,
+            f0_method: "rmvpe".to_string(),
+            sample_rate: 40000,
+            protect: 0.33,
+            rms_mix_rate: 0.25,
+            filter_radius: 3,
+            rnd_seed: 42,
+            highpass: true,
+            f0_autotune: false,
+            f0_autotune_strength: 1.0,
+            proposed_pitch: false,
+            proposed_pitch_threshold: 155.0,
+            clean_audio: false,
+            clean_strength: 0.5,
+            post_process: false,
+            post: PostFx::default(),
+            resample_sr: 0,
+            export_format: ExportFormat::Wav,
+            sid: 0,
+        }
+    }
 }
 
 impl Params {
     pub fn from_file(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
-        Self::from_json(&text)
+        Self::from_toml(&text)
     }
 
-    pub fn from_json(text: &str) -> Result<Self> {
-        let map = json::parse_flat_json(text)?;
-        let get = |key: &str| -> Result<&str> {
-            map.iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-                .ok_or_else(|| Error::params(format!("params missing key `{key}`")))
-        };
-        let pitch: i32 = get("pitch")?
-            .parse()
-            .map_err(|_| Error::params("params `pitch` is not an integer"))?;
-        let index_rate = json::parse_f32(get("index_rate")?, "index_rate")?;
-        let sample_rate: u32 = get("sample_rate")?
-            .parse()
-            .map_err(|_| Error::params("params `sample_rate` is not an integer"))?;
-        let protect = json::parse_f32(get("protect")?, "protect")?;
-        let rms_mix_rate = json::parse_f32(get("rms_mix_rate")?, "rms_mix_rate")?;
-        let filter_radius: usize = get("filter_radius")?
-            .parse()
-            .map_err(|_| Error::params("params `filter_radius` is not an integer"))?;
-        let rnd_seed: u64 = get("rnd_seed")?
-            .parse()
-            .map_err(|_| Error::params("params `rnd_seed` is not an integer"))?;
-        let f0_method = get("f0_method")?.to_string();
-        Self::validate(index_rate, protect, rms_mix_rate, filter_radius, &f0_method)?;
-        Ok(Self {
-            pitch,
-            index_rate,
-            f0_method,
-            sample_rate,
-            protect,
-            rms_mix_rate,
-            filter_radius,
-            rnd_seed,
-        })
+    pub fn from_toml(text: &str) -> Result<Self> {
+        let mut p = Params::default();
+        let mut on = FxOn::default();
+        p.post = default_fx();
+        for (key, value) in toml::parse_flat(text)? {
+            if let Some(rest) = key.strip_prefix("post_") {
+                set_post(&mut p, &mut on, rest, value, &key)?;
+            } else {
+                set_core(&mut p, &key, value)?;
+            }
+        }
+        let any_fx = on.reverb || on.limiter || on.gain || on.compressor || on.delay;
+        if any_fx && !p.post_process {
+            return Err(Error::params(
+                "post_* effect switches require post_process = true",
+            ));
+        }
+        validate_fx(&p.post)?;
+        p.post.reverb = on.reverb.then_some(p.post.reverb.unwrap_or_default());
+        p.post.limiter = on.limiter.then_some(p.post.limiter.unwrap_or_default());
+        p.post.gain_db = on.gain.then(|| p.post.gain_db.unwrap_or(0.0));
+        p.post.compressor = on
+            .compressor
+            .then_some(p.post.compressor.unwrap_or_default());
+        p.post.delay = on.delay.then_some(p.post.delay.unwrap_or_default());
+        Ok(p)
     }
 
     pub fn validate_config(&self) -> Result<()> {
-        Self::validate(
-            self.index_rate,
-            self.protect,
-            self.rms_mix_rate,
-            self.filter_radius,
-            &self.f0_method,
-        )
-    }
-
-    fn validate(
-        index_rate: f32,
-        protect: f32,
-        rms_mix_rate: f32,
-        filter_radius: usize,
-        f0_method: &str,
-    ) -> Result<()> {
-        if !(0.0..=1.0).contains(&index_rate) {
-            return Err(Error::params(format!(
-                "index_rate {index_rate} out of [0,1]"
-            )));
-        }
-        if !(0.0..=1.0).contains(&protect) {
-            return Err(Error::params(format!("protect {protect} out of [0,1]")));
-        }
-        if !(0.0..=1.0).contains(&rms_mix_rate) {
-            return Err(Error::params(format!(
-                "rms_mix_rate {rms_mix_rate} out of [0,1]"
-            )));
-        }
-        if filter_radius >= 3 && filter_radius.is_multiple_of(2) {
-            return Err(Error::params(format!(
-                "filter_radius {filter_radius} must be odd when >= 3"
-            )));
-        }
-        if f0_method != "rmvpe" {
-            return Err(Error::params(format!(
-                "unsupported f0_method `{f0_method}` (only rmvpe)"
-            )));
-        }
-        Ok(())
+        self.validate()?;
+        validate_fx(&self.post)?;
+        validate_extra(self)
     }
 }

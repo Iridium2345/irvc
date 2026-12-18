@@ -11,3 +11,5 @@ irvc-backend = { workspace = true }
 irvc-cpu = { workspace = true }
 irvc-vulkan = { workspace = true }
 irvc-graph = { workspace = true }
+flacenc = { version = "0.5.1", default-features = false }
+sori-mp3-enc = "0.3.0"

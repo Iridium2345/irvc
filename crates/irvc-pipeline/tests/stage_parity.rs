@@ -133,6 +133,7 @@ fn stage_resample_parity() -> Result<()> {
 fn rmvpe_pitch(model: &Path, basis: &[f32], wav40p: &Tensor) -> Result<(Vec<f32>, Vec<i64>)> {
     let t = std::time::Instant::now();
     let wav16 = irvc_pipeline::resample::resample(wav40p.as_f32()?, 40000, 16000)?;
+    let wav16 = irvc_pipeline::audio::highpass_16k(&wav16).expect("highpass");
     eprintln!(
         "rmvpe resample: len={} in {:.1}ms",
         wav16.len(),

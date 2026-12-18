@@ -70,7 +70,7 @@ fn verify_vulkan_audio(av: &[f32], ref_out: &Tensor) -> Result<()> {
 #[test]
 #[ignore = "requires models, golden fixtures and a Vulkan device"]
 fn offline_v3_vulkan_golden_b1() -> Result<()> {
-    let p = Params::from_file(&fixtures_dir().join("params.json"))?;
+    let p = Params::from_file(&irvc_pipeline::config_path())?;
     let model = model_dir();
     if !model.join("linxi.onnx").is_file()
         || !share_dir().join("rmvpe.onnx").is_file()
@@ -113,7 +113,7 @@ fn offline_v3_vulkan_golden_b1() -> Result<()> {
 #[test]
 #[ignore = "requires models, golden fixtures and a Vulkan device"]
 fn offline_hybrid_golden_b1() -> Result<()> {
-    let p = Params::from_file(&fixtures_dir().join("params.json"))?;
+    let p = Params::from_file(&irvc_pipeline::config_path())?;
     let model = model_dir();
     if !model.join("linxi.onnx").is_file()
         || !share_dir().join("rmvpe.onnx").is_file()

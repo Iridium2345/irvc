@@ -27,7 +27,7 @@ pub fn models_ok() -> bool {
 }
 
 pub fn load_pipe() -> Result<OfflinePipeline> {
-    let params = Params::from_file(&fixtures_dir().join("params.json"))?;
+    let params = Params::from_file(&irvc_pipeline::config_path())?;
     OfflinePipeline::load(&model_dir(), &share_dir(), &fixtures_dir(), params)
 }
 

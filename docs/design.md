@@ -72,7 +72,7 @@ WAV (tgt_sr)
 
 关键内部数据：
 - `Tensor { shape: Vec<usize>, dtype: DType, data: TensorData }`，`DType` ∈ {F32, I64, I32, Bool, U8}。
-- `Params`（离线参数）：`pitch, index_rate, protect, rms_mix_rate, filter_radius, rnd_seed`，默认来自 fixtures/golden/params.json，可被 CLI 覆盖。
+- `Params`（离线参数）：`pitch, index_rate, protect, rms_mix_rate, filter_radius, rnd_seed` 等全部字段，默认来自仓根 `irvc-v2.toml`（唯一配置文件，TOML），可被 CLI 覆盖。
 - `ModelMeta`：读 `model.toml`（`sample_rate`, `feature_dim`, `f0_method`, `index_path` 等，手写最小 TOML 解析）。
 - 线性索引：解析 Faiss `IwFl` 文件（fourcc, d, nlist, quantizer flat, invlists, ids）。检索时把全部向量重建为连续 `f32[n][768]`（137494×768 ≈ 422 MB），用 f32 内积距离实现的 L2 搜索（top_k=8）在 CPU 多线程扫描；与参考 `apply_index` 语义一致（`1/(d²+1e-8)` 加权，索引行尾复用 skip）。
 - 权重来源：三个 `.onnx` 的 initializer；只有 `model.toml` 中的模型名/采样率等是外部元数据。
@@ -118,7 +118,7 @@ WAV (tgt_sr)
 | 路径 | 内容 |
 |---|---|
 | `irvc-pipeline/src/pipeline/hop.rs` | `HopPipeline`、`HopResult`、front/generator 调度与有界队列 |
-| `irvc-cli/src/bench.rs` `bench/args.rs` | `--params`、`stage_budget`/`pipeline_budget`、`pipeline` 行 |
+| `irvc-cli/src/bench.rs` `bench/args.rs` | `--config`、`stage_budget`/`pipeline_budget`、`pipeline` 行 |
 | `irvc-cpu/src/gemm/{product,skinny,narrow}.rs` `kernels/{wide,narrow}.rs` `conv/conv2d.rs` `conv/deconv2d*.rs` | 列带并行切分、128 列宽带瘦长乘积、窄列 8x8 乘积、相位分解反卷积 |
 | `irvc-vulkan/src/vk/mod.rs` | `MAX_SETS` 1024 |
 | `irvc-graph/src/device_data/{mod,split}.rs` | 设备 `Split` 计划与执行 |
@@ -147,7 +147,7 @@ WAV (tgt_sr)
 
 1. `OfflinePipeline::load` 经 `pipeline::cache` 取产物：对每个输入文件取 `Stamp { path（canonical）, len, mtime 纳秒 }`，图另加 `rng_seed` 组成键；命中直接返回 `Arc`；未命中在锁外加载再插入。四类缓存各自有容量常量（图 8、index 2、模型元数据 8、mel basis 4），超出按插入顺序淘汰最旧项；锁只包住表操作，不包文件 IO 与解析。
 2. `OfflinePipeline` 的 `contentvec`/`rmvpe`/`generator` 改为 `Arc<Graph>`，`mel_basis` 为 `Arc<Vec<f32>>`，`index` 为 `Option<Arc<IvfFlatIndex>>`，`meta` 仍按值保存（经缓存取得后克隆）。缓存 `Arc<Graph>` 即同时复用图内的设备常驻权重与小型常量缓存。
-3. `bench` 的三次阶段加载改为同一个 `cached_graph(path, 42)`；`bench_pipeline` 的 `OfflinePipeline::load` 走同一缓存，`--params` 种子为 42 时三次阶段加载与流水线加载共用同一批 Graph 实例（同一次 bench 三张图只读一遍）。
+3. `bench` 的三次阶段加载改为同一个 `cached_graph(path, 42)`；`bench_pipeline` 的 `OfflinePipeline::load` 走同一缓存，`--config` 种子为 42 时三次阶段加载与流水线加载共用同一批 Graph 实例（同一次 bench 三张图只读一遍）。
 4. `clear_caches()` 清空四类产物缓存、resample 表，并调用 `irvc_cpu::conv::clear_pack_cache()`。测试用它隔离状态，长驻进程可用它释放内存。
 5. resample：每次调用先按原算式收集输出样本的分数相位（`frac.to_bits()`），锁住 `(in_sr, out_sr)` 的表按需补算缺失相位行（权值向量与归一化和），解锁后按原循环顺序累加输出；表按采样率对缓存，最多 8 对，超出淘汰最旧；每张表的相位行也有上限 `MAX_PHASE_ROWS`=4096，超出按最近最少使用（LRU）淘汰最久未用的行（重新遇到时重算，结果不变），命中时刷新该行的时间戳；`cached_phase_builds` 观测每表累计构建次数。
 6. deconv 打包：`deconv1d::pack_weights` 与 `deconv2d_weight::phase_weights`（从 `deconv2d_job` 拆出的打包路径，由 `Job::run` 调用）改为经 `irvc_cpu::conv::pack_cache::get_or_pack` 取打包权重（`Arc<Vec<f32>>`），几何参数入键（2D 键含两轴各自的 tap 数与分轴 tag；轴拆分不同即不同键）；结果切片按原顺序喂给 `dense_product`（或 1D 的 `run_batch`）。
@@ -202,6 +202,62 @@ WAV (tgt_sr)
 - `irvc-onnx` 解析器、后端 trait 方法签名、golden 夹具、质量阈值。
 - `Graph::run` 语义（每次重置 RNG、设备权重缓存按 owner 清理）。
 - `deconv` 的乘积与 scatter 算法（只换权重来源）。
+
+## 完整离线管线（DC 阻断 + TOML 配置 + 缺失参数，2026-12-19）
+
+### 流程
+
+1. **DC 阻断**：`audio::highpass_16k(x: &[f32]) -> Vec<f32>` 复刻 scipy `sosfiltfilt(butter(5, 48, 'high', fs=16000, output='sos'), x)`：硬编码 3 段 SOS 与 `sosfilt_zi`（f64 常量，取自 scipy 1.16.3），ntaps=6、padlen=edge=18 的 odd 延拓（左 `2x[0]-x[18..1]`，右 `2x[-1]-x[-2..-20]`），前向 sosfilt（DF2T）→ 反向 sosfilt（zi 乘 `y[-1]`）→ 反向 → 去 `edge`；全程 f64，输出转 f32。接入点：`run_features` 里 16k 重采样之后、`reflect_pad` 之前；`run_f0` 里把 padded 主采重采样到 16k 之后、`log_mel` 之前。`params.highpass` 控制（默认 true）。
+2. **golden 重导**：`scripts/export_wav_golden.py`、`export_stage_golden.py` 改读 `fixtures/golden/irvc-v2.toml`（`tomllib`）；16k 管线加 `signal.sosfiltfilt(sos, wav16k)`（contentvec 在 pad 前）；f0 先在脚本里 `librosa.resample(wav_padded_main, 40000, 16000)`、高通后传 `orig_sr=16000` 给 predictor。重导覆盖 `fixtures/golden/` 里的阶段数组与 `linxi_onnx_test.wav`、`out_pre_rms.npy`；旧夹具先拷为 `*_nohp.npy` / `linxi_onnx_test_nohp.wav` 保留，用于 `highpass=false` 等价测试。
+3. **配置**：`config/mod.rs` 的 `Params::from_file` 只读 TOML（`config/json.rs` 删除）；`irvc-v2.toml` 默认在仓库根（`env IRVC_V2_CONFIG` 可改），平坦 `key = value`，支持 `#` 注释与字符串/整数/浮点/布尔；未知键报 `Error::Params`，类型/范围错报 `Error::Params`。CLI `convert` 与 `bench` 的 `--params` 换为 `--config`（默认 `irvc-v2.toml`）；fixtures 目录解析：`IRVC_V2_FIXTURES` > 配置文件父目录含 `mel_basis_htk.npy` 时用父目录 > `fixtures/golden`。
+4. **新参数接线**（均在 `Params`，除 highpass 外默认关闭）：
+   - `f0_autotune` / `f0_autotune_strength`：`run_f0` 中 median 滤波后、量化前，逐帧把 pitchf 按 Applio `note_dict`（C2..C6，A4=440）吸附并按 strength 线性混合；autotune 开启时按 Applio 分支不乘 `pitch` 半音。
+   - `proposed_pitch` / `proposed_pitch_threshold`：valid f0 插值中位数 → `up_key = clamp(round(12*log2(threshold/median)), ±12)` → 乘 `2^((pitch+up_key)/12)`；开启时用此乘法替代普通 `2^(pitch/12)`。
+   - `clean_audio` / `clean_strength`：`denoise::spectral_gate(x, sr, strength)`：STFT 1024/hop 256/hann、逐 bin 噪声底（帧幅度中位数）门限，衰减量 = strength。
+   - `post_process` + `post_*`：`post_fx` 模块按 Applio 顺序施加 reverb → limiter → gain → compressor → delay（各效果独立开关 `post_reverb` 等）。
+   - `resample_sr`：>0 且 ≥16000 时，在 `change_rms` 之后、`peak_normalize` 之前重采样输出并改变输出采样率；否则沿用 `sample_rate`。
+   - `export_format`：WAV（现有 f32 WAV）/ FLAC（flacenc）/ MP3（sori-mp3-enc）；输出样本转 i16 交给编码器。
+   - `sid`：写入 generator 的 `ds` 输入（单人模型接受无影响）。
+
+### 模块与内部数据
+
+| 路径 | 内容 |
+|---|---|
+| `irvc-pipeline/src/audio.rs` | `highpass_16k` + 硬编码 SOS/zi/odd 延拓常量 |
+| `irvc-pipeline/src/config/mod.rs` | `Params` 全字段（含 `PostFx` 子参数结构）、TOML 解析、校验；`config/json.rs` 删除；`config/toml.rs` 的 `parse_flat`（配置，严格：拒 `[table]`/重复键/非有限浮点）与 `parse_top_level`（`model.toml`） |
+| `irvc-pipeline/src/denoise.rs`（新） | `spectral_gate(&[f32], sr, strength) -> Vec<f32>`，使用 `mel::Fft` 的逆变换 |
+| `irvc-pipeline/src/post_fx.rs`（新） | `apply(&mut [f32], sr, &PostFx)`；`reverb`/`limiter`/`compressor`/`gain`/`delay` 五个函数 |
+| `irvc-pipeline/src/export.rs`（新） | `encode(format, sr, samples) -> Result<Vec<u8>>`（WAV/FLAC/MP3） |
+| `irvc-pipeline/src/f0.rs` | `autotune_f0`（`crate::autotune` 的 54 音表）、`proposed_pitch_up_key` |
+| `irvc-pipeline/src/pipeline/{convert,stages}.rs` | 高通接入、autotune/proposed、denoise、post_fx、resample_sr、sid |
+| `irvc-cli/src/convert.rs` | `--config`；用 `export::encode` 写输出；`bench/args.rs` `--config` |
+| `scripts/export_{wav,stage}_golden.py` | 读 TOML、加高通、重导夹具 |
+
+TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_strength=1.0`、`proposed_pitch=false`、`proposed_pitch_threshold=155.0`、`clean_audio=false`、`clean_strength=0.5`、`post_process=false`、`post_reverb=false`（room_size 0.5/damping 0.5/wet_level 0.33/dry_level 0.4/width 1.0）、`post_limiter=false`（threshold_db -6.0/release_ms 0.05）、`post_gain=false`（gain_db 0.0）、`post_compressor=false`（threshold_db 0.0/ratio 1.0/attack_ms 1.0/release_ms 100.0）、`post_delay=false`（delay_seconds 0.5/feedback 0.0/mix 0.5）、`resample_sr=0`、`export_format="WAV"`、`sid=0`。
+
+### 批次
+
+1. 红测试（不依赖模型）：highpass 与夹具 parity、TOML 解析/非法值/未知键、autotune/proposed_pitch 数值、spectral_gate、post_fx 各效果、resample_sr、export 编码、sid。
+2. 实现 DC 阻断 + 重导夹具与脚本 + 适配 golden 阈值。
+3. 实现 TOML 配置 + CLI/bench `--config` + 删除 JSON 读取。
+4. 实现新参数并接入 convert 链。
+
+### 条款与红测试落点
+
+| 规格条款 | 测试 |
+|---|---|
+| DC 阻断与夹具一致 | `irvc-pipeline/tests/highpass_parity.rs`（max_abs_diff < 1e-6） |
+| highpass=false 与旧夹具等价 | `offline_chain.rs`（既有 cpu golden `nohp` 夹具，B1） |
+| highpass 默认开后 golden | `offline_chain.rs` / `vulkan_parity.rs` 重导后 B1 |
+| TOML 解析与非法值/未知键报错 | `irvc-pipeline/tests/config_toml.rs` |
+| autotune/proposed_pitch | `irvc-pipeline/tests/f0_adjust.rs` |
+| clean_audio、post_process、export_format（容器/编码）、resample_sr/sid（解析与拒绝） | `irvc-pipeline/tests/extra_params.rs` 与 `export.rs`/`denoise.rs`/`post_fx.rs` 内联单测 |
+| resample_sr / sid / clean_audio / post_process 的 convert 端到端 | `irvc-pipeline/tests/offline_chain.rs::offline_extra_params_end_to_end`（ignored，需模型） |
+| 16 s 真实音频全参数用时 | `convert --config` 含全参数（报告数值） |
+
+### 不改动的实现
+
+- 已有 8 个参数的默认值与语义；`model.toml` 格式；golden 阈值 B1；`bench` 输出格式。
 
 ## 不改动的实现
 

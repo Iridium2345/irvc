@@ -41,14 +41,10 @@ impl Fft {
         Ok(Self { n, rev, cos, sin })
     }
 
-    /// Forward FFT of a real signal of length `n`; returns the first `n/2+1` bins.
-    pub fn real_forward(&self, input: &[f32], re: &mut [f32], im: &mut [f32]) {
+    /// Radix-2 butterfly passes over bit-reversed data; `sign` is -1 for the
+    /// forward transform and +1 for the inverse.
+    fn butterflies(&self, re: &mut [f32], im: &mut [f32], sign: f32) {
         let n = self.n;
-        re.fill(0.0);
-        im.fill(0.0);
-        for (i, &v) in input.iter().enumerate() {
-            re[self.rev[i]] = v;
-        }
         let mut len = 2usize;
         while len <= n {
             let half = len / 2;
@@ -58,7 +54,7 @@ impl Fft {
                 for j in 0..half {
                     let k = j * step;
                     let wr = self.cos[k];
-                    let wi = -self.sin[k];
+                    let wi = sign * self.sin[k];
                     let a = base + j;
                     let b = a + half;
                     let tr = re[b] * wr - im[b] * wi;
@@ -71,6 +67,43 @@ impl Fft {
                 base += len;
             }
             len <<= 1;
+        }
+    }
+
+    /// Forward FFT of a real signal of length `n`; returns the first `n/2+1` bins.
+    pub fn real_forward(&self, input: &[f32], re: &mut [f32], im: &mut [f32]) {
+        re.fill(0.0);
+        im.fill(0.0);
+        for (i, &v) in input.iter().enumerate() {
+            re[self.rev[i]] = v;
+        }
+        self.butterflies(re, im, -1.0);
+    }
+
+    /// Transform length.
+    pub fn size(&self) -> usize {
+        self.n
+    }
+
+    /// Inverse FFT normalised by `1/n`: takes a full spectrum in `re`/`im`
+    /// (length `n`, conjugate-symmetric for a real signal) and leaves the
+    /// time-domain signal in `re`/`im`.
+    pub fn inverse(&self, re: &mut [f32], im: &mut [f32]) {
+        let n = self.n;
+        for i in 0..n {
+            let j = self.rev[i];
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        self.butterflies(re, im, 1.0);
+        let inv = 1.0 / n as f32;
+        for v in re.iter_mut() {
+            *v *= inv;
+        }
+        for v in im.iter_mut() {
+            *v *= inv;
         }
     }
 }
@@ -88,18 +121,15 @@ pub fn load_basis(path: &Path) -> Result<Vec<f32>> {
 }
 
 /// Shared radix-2 FFT of size [`FFT_SIZE`]; the twiddle/bit-reversal tables are
-/// built once per process.
-fn shared_fft() -> Result<&'static Fft> {
+/// built once per process. `FFT_SIZE` is a power of two, so construction
+/// cannot fail.
+pub(crate) fn shared_fft() -> &'static Fft {
     static FFT: OnceLock<Fft> = OnceLock::new();
-    if let Some(f) = FFT.get() {
-        return Ok(f);
-    }
-    let f = Fft::new(FFT_SIZE)?;
-    Ok(FFT.get_or_init(|| f))
+    FFT.get_or_init(|| Fft::new(FFT_SIZE).expect("FFT_SIZE is a power of two"))
 }
 
 /// Hann window of length [`N_FFT`], built once per process.
-fn hann_window() -> &'static [f32] {
+pub(crate) fn hann_window() -> &'static [f32] {
     static HANN: OnceLock<Vec<f32>> = OnceLock::new();
     HANN.get_or_init(|| {
         (0..N_FFT)
@@ -125,7 +155,7 @@ pub fn log_mel(audio: &[f32], basis: &[f32]) -> Result<(Vec<f32>, usize)> {
     }
     let n_frames = 1 + (padded.len() - N_FFT) / HOP;
     let hann = hann_window();
-    let fft = shared_fft()?;
+    let fft = shared_fft();
     let mut frame = vec![0.0f32; FFT_SIZE];
     let mut re = vec![0.0f32; FFT_SIZE];
     let mut im = vec![0.0f32; FFT_SIZE];
@@ -150,4 +180,30 @@ pub fn log_mel(audio: &[f32], basis: &[f32]) -> Result<(Vec<f32>, usize)> {
         }
     }
     Ok((out, n_frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared_fft;
+
+    #[test]
+    fn inverse_round_trips_forward() {
+        let fft = shared_fft();
+        let n = fft.size();
+        let input: Vec<f32> = (0..n)
+            .map(|i| ((i as f32) * 0.37).sin() + 0.25 * ((i as f32) * 0.11).cos())
+            .collect();
+        let mut re = vec![0.0f32; n];
+        let mut im = vec![0.0f32; n];
+        fft.real_forward(&input, &mut re, &mut im);
+        fft.inverse(&mut re, &mut im);
+        let scale = input.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (i, (&want, &got)) in input.iter().zip(re.iter()).enumerate() {
+            assert!(
+                (want - got).abs() < 1e-4 * scale,
+                "sample {i}: {want} vs {got}"
+            );
+            assert!(im[i].abs() < 1e-4 * scale, "imag {i}: {}", im[i]);
+        }
+    }
 }
