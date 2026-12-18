@@ -54,7 +54,7 @@ pub(crate) fn verr(what: &str, e: impl std::fmt::Debug) -> Error {
 pub(crate) const PUSH_WORDS: usize = 32;
 
 /// Maximum descriptor sets a single batch may record before it is submitted.
-pub(crate) const MAX_SETS: u32 = 64;
+pub(crate) const MAX_SETS: u32 = 1024;
 
 pub struct VkCtx {
     pub(crate) device: ash::Device,
