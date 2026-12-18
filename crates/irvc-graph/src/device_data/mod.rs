@@ -1,11 +1,8 @@
-//! Device execution of the data-movement ops (Pad / Slice / Transpose /
-//! Concat / Gather).
-//!
-//! Layouts and validation come from the `host_ops` plan helpers, so the device
-//! and host paths reject bad parameters with the same errors. A node whose
-//! data is not F32, whose rank exceeds the device limit, whose output is empty,
-//! or whose parameters do not form a valid plan is not planned here and keeps
-//! running through the host implementation.
+//! Device execution of the data-movement ops (Pad / Slice / Split / Transpose /
+//! Concat / Gather). Plans reuse the `host_ops` validation helpers, so both
+//! paths reject bad parameters with the same errors. A node whose data is not
+//! F32, whose rank exceeds the device limit, whose output is empty, or whose
+//! parameters do not form a valid plan keeps running through the host path.
 
 use irvc_backend::{DEVICE_MAX_RANK as MAX_RANK, DevTensor, PadSpec, SliceSpec};
 use irvc_core::Result;
@@ -14,10 +11,15 @@ use crate::device::{DevCtx, Src, Val, is_f32};
 use crate::exec::ExecCtx;
 use crate::host_ops;
 
+mod split;
+
 /// Validated device plan for one data-movement node.
 pub(crate) enum DataPlan {
     Pad(PadSpec),
     Slice(SliceSpec),
+    Split {
+        specs: Vec<SliceSpec>,
+    },
     Transpose(Vec<usize>),
     Concat {
         axis: usize,
@@ -162,7 +164,10 @@ fn plan_gather(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>], shape: &[usize]) -> 
 /// them or cannot run on the device.
 pub(crate) fn plan(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> Option<DataPlan> {
     let op = ctx.op_type;
-    if !matches!(op, "Pad" | "Slice" | "Transpose" | "Concat" | "Gather") {
+    if !matches!(
+        op,
+        "Pad" | "Slice" | "Split" | "Transpose" | "Concat" | "Gather"
+    ) {
         return None;
     }
     if !is_f32(srcs.first()) {
@@ -174,6 +179,9 @@ pub(crate) fn plan(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> Option<DataPl
     }
     if op == "Slice" {
         return plan_slice(srcs, shape);
+    }
+    if op == "Split" {
+        return split::plan(ctx, srcs, shape);
     }
     if op == "Transpose" {
         return plan_transpose(ctx, shape);
@@ -187,7 +195,7 @@ pub(crate) fn plan(ctx: &ExecCtx<'_>, srcs: &[Option<Src<'_>>]) -> Option<DataPl
 /// Device tensors a data-movement node reads as data inputs.
 fn data_inputs(op: &str, n_inputs: usize) -> Vec<usize> {
     match op {
-        "Pad" | "Slice" | "Transpose" | "Gather" => vec![0],
+        "Pad" | "Slice" | "Split" | "Transpose" | "Gather" => vec![0],
         "Concat" => (0..n_inputs).collect(),
         _ => Vec::new(),
     }
@@ -207,6 +215,23 @@ pub(crate) fn exec(
     let out = match plan {
         DataPlan::Pad(spec) => dev.pad(data, spec)?,
         DataPlan::Slice(spec) => dev.slice(data, spec)?,
+        DataPlan::Split { specs } => {
+            let mut outs: Vec<Val> = Vec::with_capacity(specs.len());
+            for spec in specs {
+                match dev.slice(data, spec) {
+                    Ok(t) => outs.push(Val::Dev(t)),
+                    Err(e) => {
+                        for t in outs {
+                            if let Val::Dev(t) = t {
+                                dev.release(t);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(outs);
+        }
         DataPlan::Transpose(perm) => dev.transpose(data, perm)?,
         DataPlan::Concat { axis } => {
             let mut ins: Vec<&DevTensor> = Vec::with_capacity(srcs.len());
