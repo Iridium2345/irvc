@@ -151,14 +151,33 @@ fn dispatch(tasks: Vec<Task>) {
         }
         pool.cv.notify_all();
     }
-    let mut g = lock(&job.gate);
-    while job.pending.load(Ordering::Acquire) != 0 {
-        g = job.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(g);
+    help(pool, &job);
     let payload = lock(&job.panic).take();
     if let Some(p) = payload {
         resume_unwind(p);
+    }
+}
+
+/// Wait for `job`, taking tasks from the pool queue in the meantime.
+///
+/// The submitting thread is already awake, so instead of blocking on the
+/// completion condvar it drains work from the same queue the workers pop
+/// from: the split stays work-stealing and one more core helps.
+fn help(pool: &'static Pool, job: &Arc<Job>) {
+    while job.pending.load(Ordering::Acquire) != 0 {
+        let next = {
+            let mut q = lock(&pool.queue);
+            q.pop_front()
+        };
+        if let Some(item) = next {
+            run_item(item);
+            continue;
+        }
+        let mut g = lock(&job.gate);
+        while job.pending.load(Ordering::Acquire) != 0 {
+            g = job.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        return;
     }
 }
 
