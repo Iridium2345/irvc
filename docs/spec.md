@@ -36,7 +36,7 @@
 
 - **跨 hop 流水线**：流式 hop 管线（`HopPipeline::run`）对一串 hop 窗口重叠调度——hop k 的 generator 与 hop k+1 的 front（ContentVec + RMVPE + index + protect）并行执行；输出与逐 hop 串行执行结果 bitwise 相同（cpu 后端）。hop 窗口直接作为前端输入（不施加离线 3 s 反射填充）；离线 `convert` 保持单窗整段语义不变。任一阶段失败时整次 `run` 返回该错误，不吞掉、不产出部分结果。
 - **CPU 前端内核并行切分**：matmul/gemm 在行任务数不足以填满线程时按列带并行切分（每个列块一次流式读取、跨行块复用）；2D Conv 复用共享稠密乘积；2D ConvTranspose 按输出相位分解走稠密乘积；与旧实现的值差在 parity 容差内（浮点舍入）；同后端两次运行 bitwise 相同仍成立。1D conv 未改。
-- **Vulkan 批次与宿主边界**：设备批容量从 64 个描述符集提到 1024（描述符池同扩）；`Split` 在设备执行（逐输出切片，尺寸取 sizes 输入 / `split` 属性 / 均分，与宿主结果逐位相同）；`BatchNormalization`、`Equal`/`Less`/`Greater`、`Where`、`CumSum` 在 F32、rank ≤ 6、元素数 > 0 时在设备执行（`Where` 的 cond 须为设备张量，设备掩码为 F32 0/1；`CumSum` 轴向规则与宿主共用 `norm_axis`），`ReduceMean`/`ReduceSum` 要求设备输入，`RandomNormalLike` 只读输入形状不下载；其余宿主算子（`ConstantOfShape`、`ScatterND`、`Range`、`Cast`（非 F32）、`Expand` 等）保持宿主执行；设备路径输出与宿主路径在 B1 阈值内一致。单次运行（warm）跨越 CPU/GPU 边界的搬运计数：contentvec uploads 1 / downloads 1，rmvpe 1 / 1，generator 7 / 1。
+- **Vulkan 批次与宿主边界**：设备批容量从 64 个描述符集提到 1024（描述符池同扩）；`Split` 在设备执行（逐输出切片，尺寸取 sizes 输入 / `split` 属性 / 均分，与宿主结果逐位相同）；`BatchNormalization`、`Equal`/`Less`/`Greater`、`Where`、`CumSum` 在 F32、rank ≤ 6、元素数 > 0 时在设备执行（`Where` 的 cond 须为设备张量，设备掩码为 F32 0/1；`CumSum` 轴向规则与宿主共用 `norm_axis`），`ReduceMean`/`ReduceSum` 要求设备输入，`RandomNormalLike` 只读输入形状不下载；其余宿主算子（`ConstantOfShape`、`ScatterND`、`Range`、`Cast`（非 F32）、`Expand` 等）保持宿主执行；设备路径输出与宿主路径在 B1 阈值内一致。单次运行（warm）跨越 CPU/GPU 边界的搬运计数：contentvec uploads 2 / downloads 2，rmvpe 1 / 1，generator 9 / 1。
 - **同图 CPU/GPU 并行（未启用）**：同一张图内把大算子在 CPU 与 GPU 之间按输出块切分的原型实测为负收益（generator T=34：纯 GPU 65 ms → 切分后 89 ms；T=170：181 → 296 ms；T=340：335 → 561 ms；数值一致 mad=0.000000）。逐节点切分需要的设备-主机往返与批次同步开销超过并行收益，因此该路径不进入链路，不做；重新评估需要先有免同步的共享内存或算子级融合路径。
 
 ### 性能与质量
