@@ -60,36 +60,17 @@ pub(crate) const PUSH_WORDS: usize = 32;
 /// Maximum descriptor sets a single batch may record before it is submitted.
 pub(crate) const MAX_SETS: u32 = 1024;
 
-/// Wall-clock budget for one submitted batch, in milliseconds. A batch is
-/// submitted once the recorded dispatch count reaches the adapted limit, which
-/// is tuned from measured batch times so no single queue submission runs long
-/// enough to trip the driver watchdog (which resets the device and loses the
-/// context).
-pub(crate) const BATCH_BUDGET_MS: f64 = 250.0;
-
-/// Dispatch limit a fresh context starts with, before any batch time has been
-/// measured.
-pub(crate) const BATCH_INITIAL_DISPATCHES: u32 = 64;
-
-/// Floor for the adapted dispatch limit: fewer dispatches per batch would make
-/// the per-batch fence wait dominate.
-pub(crate) const BATCH_MIN_DISPATCHES: u32 = 8;
-
-/// Next batch's dispatch limit, given the measured wall time of a batch that
-/// recorded `limit` dispatches. Over budget halves the limit, well under
-/// budget doubles it, otherwise it stays.
-pub(crate) fn adapt_limit(limit: u32, ms: f64) -> u32 {
-    if !ms.is_finite() || ms <= 0.0 {
-        return limit;
-    }
-    if ms > BATCH_BUDGET_MS {
-        (limit / 2).max(BATCH_MIN_DISPATCHES)
-    } else if ms * 4.0 < BATCH_BUDGET_MS {
-        (limit.saturating_mul(2)).min(MAX_SETS)
-    } else {
-        limit
-    }
-}
+/// Dispatches recorded into one batch before it is submitted.
+///
+/// The bound is a dispatch count, not a time budget: recording cannot know a
+/// dispatch's GPU cost, and the cost of consecutive dispatches within one run
+/// differs by more than an order of magnitude (measured on the generator at
+/// T=898: 448 leading dispatches took 57 ms, the 270 trailing ones took
+/// 775 ms). A fixed small cap bounds the worst batch instead of chasing the
+/// mix: 64 dispatches at the heaviest measured per-dispatch cost (~2.9 ms) is
+/// under 200 ms, an order of magnitude below the driver watchdog that resets
+/// the device and loses the context.
+pub(crate) const BATCH_DISPATCHES: u32 = 64;
 
 /// Upper bound on execution contexts, whatever the queue family provides.
 pub(crate) const MAX_CONTEXTS: usize = 4;
@@ -111,9 +92,6 @@ pub struct VkCtx {
     pub(crate) batch_open: bool,
     pub(crate) batch_dispatches: u32,
     pub(crate) sets_used: u32,
-    /// Dispatch count at which the open batch is submitted; adapted from
-    /// measured batch times by [`adapt_limit`].
-    pub(crate) batch_limit: u32,
     /// Buffers read and written by dispatches since the last barrier: a new
     /// dispatch conflicts when it reads a pending write or writes a pending
     /// read/write, and only then is a barrier recorded.
