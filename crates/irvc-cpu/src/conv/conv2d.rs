@@ -7,85 +7,49 @@
 //! contiguous, so the parallel split over channel blocks writes disjoint
 //! slices of `y`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use irvc_backend::ConvAttr;
 use irvc_core::{Error, Result, Tensor};
 
 use super::conv2d_panel::{Geom, chunk_len, fill_bias, pack_panel};
 use super::{bias_vec, out_len};
-use crate::kernels::{Tier, TileJob, tier, tile};
-use crate::par::{par_rows, task_rows};
+use crate::gemm::{Product, dense_product};
 
-/// Packed panel of output positions `p0..p0 + cn` and its destination scale.
+/// Packed panel of output positions `p0..p0 + cn`.
 struct Chunk<'a> {
     panel: &'a [f32],
     p0: usize,
     cn: usize,
-    beta: f32,
 }
 
-/// Fill columns `p0..p0 + cn` of the channel rows in `chunk` with `bs`.
-fn fill_bias_chunk(chunk: &mut [f32], n_pos: usize, ch: &Chunk<'_>, bs: &[f32]) {
-    for (r, bs) in bs.iter().enumerate() {
-        chunk[r * n_pos + ch.p0..r * n_pos + ch.p0 + ch.cn].fill(*bs);
-    }
-}
-
-/// Tile all `(mr, nr)` blocks of the channel rows owned by one task; `false`
-/// reports a rejected tile job.
-fn tile_rows(g: &Geom<'_>, ch: &Chunk<'_>, chunk: &mut [f32], co0: usize, t: Tier) -> bool {
-    let (n_pos, k) = (g.n_pos(), g.k());
-    let rows = chunk.len() / n_pos;
-    let mut r = 0;
-    while r < rows {
-        let mr = (rows - r).min(t.mr);
-        let mut col = 0;
-        while col < ch.cn {
-            let nr = (ch.cn - col).min(t.nr);
-            let job = TileJob {
-                mr,
-                nr,
-                groups: 1,
-                taps: k,
-                a: &g.w[(co0 + r) * k..],
-                a_row: k,
-                a_g: 0,
-                a_k: 1,
-                b: &ch.panel[col..],
-                b_g: 0,
-                b_row: ch.cn,
-                b_col: 1,
-            };
-            let c = &mut chunk[r * n_pos + ch.p0 + col..];
-            if tile(&job, c, n_pos, ch.beta).is_err() {
-                return false;
-            }
-            col += nr;
-        }
-        r += mr;
-    }
-    true
-}
-
-/// Accumulate one position chunk `p0..p0 + cn` of `y` from the packed panel.
+/// Accumulate one position chunk `p0..p0 + cn` of `y` from the packed panel,
+/// through the shared dense product (row or column-band parallel split).
 fn gemm_chunk(g: &Geom<'_>, ch: &Chunk<'_>, y: &mut [f32], bias: Option<&[f32]>) -> Result<()> {
-    let n_pos = g.n_pos();
-    let t = tier();
-    let rows_per = task_rows(g.cout, t.mr);
-    let failed = AtomicBool::new(false);
-    par_rows(y, rows_per * n_pos, |task, chunk| {
-        let co0 = task * rows_per;
-        let rows = chunk.len() / n_pos;
-        if let Some(bs) = bias {
-            fill_bias_chunk(chunk, n_pos, ch, &bs[co0..co0 + rows]);
+    let (n_pos, cout, k) = (g.n_pos(), g.cout, g.k());
+    let mut tmp = vec![0.0f32; cout * ch.cn];
+    let p = Product {
+        a: g.w,
+        a_row: k,
+        a_k: 1,
+        b: ch.panel,
+        b_row: ch.cn,
+        b_col: 1,
+        m: cout,
+        n: ch.cn,
+        k,
+    };
+    dense_product(&p, &mut tmp)?;
+    for co in 0..cout {
+        let dst = &mut y[co * n_pos + ch.p0..][..ch.cn];
+        let src = &tmp[co * ch.cn..][..ch.cn];
+        match bias {
+            Some(bs) => {
+                let b = bs[co];
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = *s + b;
+                }
+            }
+            None => dst.copy_from_slice(src),
         }
-        if !tile_rows(g, ch, chunk, co0, t) {
-            failed.store(true, Ordering::Relaxed);
-        }
-    });
-    if failed.load(Ordering::Relaxed) {
-        return Err(Error::shape("conv2d tile out of bounds"));
     }
     Ok(())
 }
@@ -103,7 +67,6 @@ fn conv2d_slice(
         fill_bias(y_group, bias, n_pos);
         return Ok(());
     }
-    let beta = if bias.is_some() { 1.0 } else { 0.0 };
     let mut p0 = 0;
     while p0 < n_pos {
         let cn = chunk.min(n_pos - p0);
@@ -112,7 +75,6 @@ fn conv2d_slice(
             panel: &panel[..k * cn],
             p0,
             cn,
-            beta,
         };
         gemm_chunk(geom, &ch, y_group, bias)?;
         p0 += cn;

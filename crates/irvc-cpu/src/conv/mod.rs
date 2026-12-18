@@ -6,6 +6,7 @@ mod conv2d_panel;
 mod conv_transpose1d;
 mod deconv1d;
 mod deconv2d;
+mod deconv2d_job;
 mod deconv_run;
 
 use irvc_backend::{ConvAttr, ConvTransposeAttr};

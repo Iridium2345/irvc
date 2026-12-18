@@ -66,15 +66,84 @@ fn tile_rows(p: &Product<'_>, out: &mut [f32], r_base: usize, rows: usize) -> bo
     true
 }
 
-/// `out = A * B`, spreading row blocks over the worker threads. Every output
-/// element belongs to exactly one tile, so the thread split cannot change the
-/// result.
-pub(crate) fn product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
-    if p.m == 0 || p.n == 0 {
-        return Ok(());
+/// Column band width for `n` columns spread over the worker threads, in whole
+/// `nr` tiles: returns `(bands, width)`.
+fn col_band(p: &Product<'_>, threads: usize) -> (usize, usize) {
+    let nr = tier().nr;
+    let blocks = p.n.div_ceil(nr);
+    let bands = threads.min(blocks).max(1);
+    let per = blocks.div_ceil(bands);
+    (bands, per * nr)
+}
+
+/// Compute `cols` output columns starting at `c0` for every row into `out`
+/// (row stride `ldc`). Column tiles are the outer loop so each block of `B`
+/// stays hot across the row blocks that consume it.
+fn tile_cols(p: &Product<'_>, out: &mut [f32], c0: usize, cols: usize, ldc: usize) -> bool {
+    let t = tier();
+    let (mr, nr) = (t.mr, t.nr);
+    let mut col = 0;
+    while col < cols {
+        let nr_act = (cols - col).min(nr);
+        let mut r = 0;
+        while r < p.m {
+            let mr_act = (p.m - r).min(mr);
+            let job = TileJob {
+                mr: mr_act,
+                nr: nr_act,
+                groups: 1,
+                taps: p.k,
+                a: &p.a[r * p.a_row..],
+                a_row: p.a_row,
+                a_g: 0,
+                a_k: p.a_k,
+                b: &p.b[(c0 + col) * p.b_col..],
+                b_g: 0,
+                b_row: p.b_row,
+                b_col: p.b_col,
+            };
+            if tile(&job, &mut out[r * ldc + col..], ldc, 0.0).is_err() {
+                return false;
+            }
+            r += mr_act;
+        }
+        col += nr_act;
     }
-    check(p, out.len())?;
-    let rows_per_task = task_rows(p.m, tier().mr);
+    true
+}
+
+/// `out = A * B` with one task per column band across all `m` rows: used when
+/// the row split cannot fill the worker threads (small token counts), so each
+/// column block of `B` is streamed once instead of once per row block.
+fn product_cols(p: &Product<'_>, out: &mut [f32], bands: usize, cw: usize) -> Result<()> {
+    let mut scratch = vec![0.0f32; bands * p.m * cw];
+    let failed = AtomicBool::new(false);
+    par_rows(&mut scratch, p.m * cw, |band, buf| {
+        let c0 = band * cw;
+        if c0 < p.n && !tile_cols(p, buf, c0, (p.n - c0).min(cw), cw) {
+            failed.store(true, Ordering::Relaxed);
+        }
+    });
+    if failed.load(Ordering::Relaxed) {
+        return Err(Error::shape("matmul tile out of bounds"));
+    }
+    for r in 0..p.m {
+        for band in 0..bands {
+            let c0 = band * cw;
+            if c0 >= p.n {
+                break;
+            }
+            let cols = (p.n - c0).min(cw);
+            out[r * p.n + c0..r * p.n + c0 + cols]
+                .copy_from_slice(&scratch[(band * p.m + r) * cw..][..cols]);
+        }
+    }
+    Ok(())
+}
+
+/// Row split: `out = A * B` spread over row blocks; every output element
+/// belongs to exactly one tile so the thread split cannot change the result.
+fn product_rows(p: &Product<'_>, out: &mut [f32], rows_per_task: usize) -> Result<()> {
     let failed = AtomicBool::new(false);
     par_rows(out, rows_per_task * p.n, |task, chunk| {
         let r_base = task * rows_per_task;
@@ -87,6 +156,26 @@ pub(crate) fn product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
         return Err(Error::shape("matmul tile out of bounds"));
     }
     Ok(())
+}
+
+/// `out = A * B`, splitting along rows when that fills the worker threads and
+/// along column bands otherwise.
+pub(crate) fn product(p: &Product<'_>, out: &mut [f32]) -> Result<()> {
+    if p.m == 0 || p.n == 0 {
+        return Ok(());
+    }
+    check(p, out.len())?;
+    let threads = crate::par::threads();
+    let rows_per_task = task_rows(p.m, tier().mr);
+    let row_tasks = p.m.div_ceil(rows_per_task);
+    if row_tasks >= threads {
+        return product_rows(p, out, rows_per_task);
+    }
+    let (bands, cw) = col_band(p, threads);
+    if bands <= row_tasks {
+        return product_rows(p, out, rows_per_task);
+    }
+    product_cols(p, out, bands, cw)
 }
 
 /// Same as [`product`] but runs every row tile on the calling thread.
