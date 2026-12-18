@@ -86,3 +86,24 @@ where
     let chunk = out.len().div_ceil(want);
     pool::run_parts(out, chunk, chunk, chunk, &f);
 }
+
+/// Run `f(offset, chunk)` over contiguous chunks of `out` of any `Send` element
+/// type in parallel on the worker pool. Unlike [`par_parts`] there is no
+/// element-count threshold: callers use this when each element is expensive.
+pub fn par_chunks<T, F>(out: &mut [T], f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
+{
+    if out.is_empty() {
+        return;
+    }
+    let nt = threads().min(out.len());
+    if nt <= 1 {
+        f(0, out);
+        return;
+    }
+    let want = (nt * OVERCOMMIT).min(out.len());
+    let chunk = out.len().div_ceil(want);
+    pool::run_parts(out, chunk, chunk, chunk, &f);
+}

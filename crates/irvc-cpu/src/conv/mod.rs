@@ -7,7 +7,14 @@ mod conv_transpose1d;
 mod deconv1d;
 mod deconv2d;
 mod deconv2d_job;
+mod deconv2d_weight;
 mod deconv_run;
+pub mod pack_cache;
+
+/// Drop every cached packed ConvTranspose weight.
+pub fn clear_pack_cache() {
+    pack_cache::clear();
+}
 
 use irvc_backend::{ConvAttr, ConvTransposeAttr, Epilogue};
 use irvc_core::{Error, Result, Tensor};

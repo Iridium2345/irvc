@@ -1,8 +1,9 @@
-//! Persistent worker pool backing [`super::par_rows`] and [`super::par_parts`].
+//! Persistent worker pool backing [`super::par_rows`], [`super::par_parts`] and
+//! [`super::par_chunks`].
 //!
 //! Safety contract of the queue: every slice pointer handed to a task is
-//! derived from a part of the caller's `&mut [f32]`, the parts are disjoint,
-//! and the caller blocks until its submission's pending count reaches zero,
+//! derived from a part of the caller's `&mut [T]` (any `Send` element type),
+//! the parts are disjoint, and the caller blocks until its submission's pending count reaches zero,
 //! so the borrowed data outlive every task. A task never waits on another
 //! submission, and a partitioning call made from a worker thread runs inline,
 //! so a submission cannot deadlock against the pool.
@@ -17,13 +18,13 @@ use std::thread;
 
 use super::threads;
 
-/// Arguments of one queued task: start index, row stride, slice pointer and
-/// slice length. See the module docs for the pointer lifetime contract.
+/// Arguments of one queued task: start index, row stride, element pointer and
+/// element count. See the module docs for the pointer lifetime contract.
 #[derive(Clone, Copy)]
 struct TaskArgs {
     key: usize,
     row: usize,
-    ptr: *mut f32,
+    ptr: *mut u8,
     len: usize,
 }
 
@@ -182,38 +183,41 @@ fn help(pool: &'static Pool, job: &Arc<Job>) {
 }
 
 /// Trampoline: runs the row chunks of one queued part.
-unsafe fn part_rows<F>(f: *const (), args: TaskArgs)
+unsafe fn part_rows<T, F>(f: *const (), args: TaskArgs)
 where
-    F: Fn(usize, &mut [f32]) + Sync + Send,
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
 {
     // SAFETY: `f` is the `&F` passed by `run_parts`; the slice is this task's
     // exclusive part and lives until the submission completes.
     let f = unsafe { &*f.cast::<F>() };
-    let part = unsafe { std::slice::from_raw_parts_mut(args.ptr, args.len) };
+    let part = unsafe { std::slice::from_raw_parts_mut(args.ptr.cast::<T>(), args.len) };
     for (j, chunk) in part.chunks_mut(args.row).enumerate() {
         f(args.key + j, chunk);
     }
 }
 
 /// Trampoline: runs one contiguous part in one call.
-unsafe fn part_block<F>(f: *const (), args: TaskArgs)
+unsafe fn part_block<T, F>(f: *const (), args: TaskArgs)
 where
-    F: Fn(usize, &mut [f32]) + Sync + Send,
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
 {
     // SAFETY: as in `part_rows`.
     let f = unsafe { &*f.cast::<F>() };
-    let part = unsafe { std::slice::from_raw_parts_mut(args.ptr, args.len) };
+    let part = unsafe { std::slice::from_raw_parts_mut(args.ptr.cast::<T>(), args.len) };
     f(args.key, part);
 }
 
-/// Split `out` into disjoint parts of `block` floats and run `f` on each part
-/// (in `row`-sized chunks when `row != block`) on the pool.
-pub(super) fn run_parts<F>(out: &mut [f32], block: usize, row: usize, key_step: usize, f: &F)
+/// Split `out` into disjoint parts of `block` elements and run `f` on each
+/// part (in `row`-sized chunks when `row != block`) on the pool.
+pub(super) fn run_parts<T, F>(out: &mut [T], block: usize, row: usize, key_step: usize, f: &F)
 where
-    F: Fn(usize, &mut [f32]) + Sync + Send,
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
 {
-    let call: unsafe fn(*const (), TaskArgs) = part_rows::<F>;
-    let block_call: unsafe fn(*const (), TaskArgs) = part_block::<F>;
+    let call: unsafe fn(*const (), TaskArgs) = part_rows::<T, F>;
+    let block_call: unsafe fn(*const (), TaskArgs) = part_block::<T, F>;
     let call = if row == block { block_call } else { call };
     let fptr = f as *const F as *const ();
     let tasks: Vec<Task> = out
@@ -225,7 +229,7 @@ where
             args: TaskArgs {
                 key: gi * key_step,
                 row,
-                ptr: part.as_mut_ptr(),
+                ptr: part.as_mut_ptr().cast::<u8>(),
                 len: part.len(),
             },
         })

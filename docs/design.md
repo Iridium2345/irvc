@@ -141,6 +141,68 @@ WAV (tgt_sr)
 - golden fixtures。
 - `irvc-onnx` 解析器。
 
+## 进程内产物缓存与派生表复用（2026-12-19）
+
+### 流程
+
+1. `OfflinePipeline::load` 经 `pipeline::cache` 取产物：对每个输入文件取 `Stamp { path（canonical）, len, mtime 纳秒 }`，图另加 `rng_seed` 组成键；命中直接返回 `Arc`；未命中在锁外加载再插入。四类缓存各自有容量常量（图 8、index 2、模型元数据 8、mel basis 4），超出按插入顺序淘汰最旧项；锁只包住表操作，不包文件 IO 与解析。
+2. `OfflinePipeline` 的 `contentvec`/`rmvpe`/`generator` 改为 `Arc<Graph>`，`mel_basis` 为 `Arc<Vec<f32>>`，`index` 为 `Option<Arc<IvfFlatIndex>>`，`meta` 仍按值保存（经缓存取得后克隆）。缓存 `Arc<Graph>` 即同时复用图内的设备常驻权重与小型常量缓存。
+3. `bench` 的三次阶段加载改为同一个 `cached_graph(path, 42)`；`bench_pipeline` 的 `OfflinePipeline::load` 走同一缓存，`--params` 种子为 42 时三次阶段加载与流水线加载共用同一批 Graph 实例（同一次 bench 三张图只读一遍）。
+4. `clear_caches()` 清空四类产物缓存、resample 表，并调用 `irvc_cpu::conv::clear_pack_cache()`。测试用它隔离状态，长驻进程可用它释放内存。
+5. resample：每次调用先按原算式收集输出样本的分数相位（`frac.to_bits()`），锁住 `(in_sr, out_sr)` 的表按需补算缺失相位行（权值向量与归一化和），解锁后按原循环顺序累加输出；表按采样率对缓存，最多 8 对，超出淘汰最旧；每张表的相位行也有上限 `MAX_PHASE_ROWS`=4096，超出按插入顺序淘汰最旧行（重新遇到时重算，结果不变）。
+6. deconv 打包：`deconv1d::pack_weights` 与 `deconv2d_weight::phase_weights`（从 `deconv2d_job` 拆出的打包路径，由 `Job::run` 调用）改为经 `irvc_cpu::conv::pack_cache::get_or_pack` 取打包权重（`Arc<Vec<f32>>`），几何参数入键（2D 键含两轴各自的 tap 数与分轴 tag；轴拆分不同即不同键）；结果切片按原顺序喂给 `dense_product`（或 1D 的 `run_batch`）。
+7. STFT / F0 常量：`mel::log_mel` 用进程级 `OnceLock` 的 `Fft`（FFT_SIZE）与 Hann 窗；`f0::decode_f0` 用 `OnceLock` 的 cents 映射切片。
+8. `IvfFlatIndex::search` 用 `irvc_cpu::par::par_chunks` 并行：每行 `search_one` 的结果先写到 `Vec<Vec<(f32, i64)>>` 的对应槽，再顺序摊平到 `dist`/`ids`（与串行顺序一致）。
+
+### 模块与内部数据
+
+| 路径 | 内容 |
+|---|---|
+| `irvc-pipeline/src/pipeline/cache.rs`（新） | `Stamp`、`Table<K, V>`（FIFO 表）、`cached_graph/cached_index/cached_meta/cached_basis`、`clear`；容量常量 `MAX_GRAPHS=8`/`MAX_INDEXES=2`/`MAX_METAS=8`/`MAX_BASES=4`；`Stamp::of` 取不到键时报 `Error::Io`（不静默绕过缓存） |
+| `irvc-pipeline/src/pipeline/{load,mod,stages}.rs` | `load` 走缓存；`OfflinePipeline` 字段改 `Arc`；`stages` 适配 `Arc` 解引用 |
+| `irvc-pipeline/src/resample.rs` | `ResampleTable { half, fc, window, rows: Mutex<Rows> }`、`Rows { map: HashMap<u64, Arc<Row>>, order: VecDeque<u64> }`、`Row { w: Vec<f64>, wsum: f64 }`；`static TABLES: OnceLock<Mutex<Vec<((u32,u32), Arc<ResampleTable>)>>>`，上限 8 对；每表行数上限 `MAX_PHASE_ROWS`=4096，FIFO 淘汰 |
+| `irvc-pipeline/src/mel.rs` | `OnceLock<Fft>` 与 `OnceLock<Vec<f32>>`（Hann） |
+| `irvc-pipeline/src/f0.rs` | `OnceLock<Vec<f32>>`（cents 映射），`cents_mapping()` 返回拷贝，`decode_f0` 用静态切片 |
+| `irvc-pipeline/src/index/search.rs` | `search` 改用 `par::par_chunks`，不再 `thread::scope` |
+| `irvc-cpu/src/conv/pack_cache.rs`（新） | `PackKey { ptr: usize, len: usize, kind: u8, dims: [usize; 10] }`、条目 `{key, src: Vec<f32>, packed: Arc<Vec<f32>>}`、`get_or_pack(key, src, build)`、`stats()`、`clear()`；上限 32 条且源副本浮点总数上限 `MAX_SOURCE_FLOATS`=8Mi，FIFO 淘汰 |
+| `irvc-cpu/src/conv/{deconv1d,deconv2d_weight,deconv2d_job}.rs` | 打包经 `pack_cache`（2D 从 `deconv2d_job.rs` 拆出 `deconv2d_weight.rs`），键含几何参数（1D：`cin_pg/cout_g/k/group`；2D：`gi/ph/pw/cout_g/cin_pg/kh/kw/taps_h.len()/taps_w.len()/分轴 tag`） |
+| `irvc-cpu/src/par/{mod,pool}.rs` | `par_chunks<T: Send>(out, f)`：`TaskArgs` 指针改为字节指针 + 泛型 trampoline，复用现有池与 `OVERCOMMIT` 分块 |
+| `irvc-cli/src/bench.rs` | 三次 `Graph::from_file` → `cached_graph(path, 42)` |
+
+打包缓存键的安全性：`ptr` 只作桶定位提示；命中要求 `kind`/`dims`/长度相等且 `src` 与条目内保存的源权重复本逐位相等，因此地址被复用也不会错配；条目持有源副本，权值变化时未命中并重建。
+
+### 批次
+
+1. 批次 1：A 侧产物缓存（`cache.rs`、`OfflinePipeline` 字段 Arc、`bench` 复用、`clear_caches`）+ 缓存单测。
+2. 批次 2：resample 相位表 + 逐位一致测试。
+3. 批次 3：deconv 打包缓存 + 逐位一致/变更失效测试。
+4. 批次 4：mel/f0 常量表 + `par_chunks` 泛化与 index 检索复用 + 一致性测试。
+
+每批红测试 → 实现 → `fmt`/`clippy`/`cargo test --release`；收尾跑全量 `--ignored` golden。
+
+### 条款与红测试落点
+
+| 规格条款 | 测试 |
+|---|---|
+| 同路径同戳重复加载复用同一对象 | `irvc-pipeline/tests/cache_tests.rs::graph_cache_reuses_loaded_object`（`Arc::ptr_eq`） |
+| 文件变化后重新加载 | 同上 `graph_cache_reloads_after_file_change`（改内容/mtime 后内容为新值且对象不同） |
+| 缓存容量有界 | 同上 `cache_evicts_oldest_beyond_capacity` |
+| 缺失文件显式报错 | 同上 `missing_file_is_an_explicit_io_error`（`cached_graph`/`cached_meta`/`cached_basis` 均 `Error::Io`） |
+| resample 相位表逐位一致 | `irvc-pipeline/tests/resample_cache.rs::phase_table_bitwise_matches_direct`（多组采样率与原公式对照，逐位相等） |
+| resample 表复用（不随调用增长） | 同上 `table_rows_do_not_grow_after_repeat` |
+| resample 相位行有界 | 同上 `phase_table_rows_are_bounded`（11025→40000、40000 样本产生 6505 个不同相位，行数保持 ≤ `MAX_PHASE_ROWS`） |
+| deconv 打包逐位一致与权值变更 | `irvc-cpu/tests/pack_cache.rs::packed_weights_bitwise_stable` + `changed_weight_rebuilds` |
+| 2D 打包键区分轴拆分 | `irvc-cpu/src/conv/deconv2d_weight.rs` 单测 `axis_split_distinguishes_packed_weights` |
+| index 并行检索与串行一致 | `irvc-pipeline/src/index/search.rs` 单测（合成小索引，`par_chunks` 路径与逐行结果逐位一致） |
+| FFT/cents 常量复用不改结果 | 既有 `stage_parity` golden（ignored） |
+| 行为不变 | 既有全量测试 + 三个全链 golden |
+
+### 不改动的实现
+
+- `irvc-onnx` 解析器、后端 trait 方法签名、golden 夹具、质量阈值。
+- `Graph::run` 语义（每次重置 RNG、设备权重缓存按 owner 清理）。
+- `deconv` 的乘积与 scatter 算法（只换权重来源）。
+
 ## 不改动的实现
 
 无（全新工作区，不迁移旧代码）。

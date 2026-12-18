@@ -1,17 +1,20 @@
 //! Pipeline loading and configuration validation.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use irvc_core::{Error, Result};
-use irvc_graph::Graph;
 
 use super::OfflinePipeline;
+use super::cache::{cached_basis, cached_graph, cached_index, cached_meta};
 use crate::config::{ModelMeta, Params};
 use crate::index::IvfFlatIndex;
-use crate::mel;
 
 impl OfflinePipeline {
     /// Load model metadata, graphs, mel basis and index from directories.
+    ///
+    /// Each artefact comes from the process-local cache, so a second load of
+    /// unchanged files reuses the loaded objects.
     pub fn load(
         model_dir: &Path,
         share_dir: &Path,
@@ -19,20 +22,21 @@ impl OfflinePipeline {
         params: Params,
     ) -> Result<Self> {
         params.validate_config()?;
-        let meta = ModelMeta::from_file(&model_dir.join("model.toml"))?;
+        let meta = cached_meta(&model_dir.join("model.toml"))?;
         validate_meta(&params, &meta)?;
         let embedder = embedder_path(share_dir, &meta)?;
-        let contentvec = load_graph(&embedder, "contentvec", params.rnd_seed)?;
-        let rmvpe = load_graph(&share_dir.join("rmvpe.onnx"), "rmvpe", params.rnd_seed)?;
-        let generator = load_graph(
-            &model_dir.join(&meta.model_path),
-            "generator",
-            params.rnd_seed,
-        )?;
-        let mel_basis = mel::load_basis(&fixtures_dir.join("mel_basis_htk.npy"))?;
+        let rmvpe_path = share_dir.join("rmvpe.onnx");
+        let gen_path = model_dir.join(&meta.model_path);
+        require_file(&embedder, "contentvec")?;
+        require_file(&rmvpe_path, "rmvpe")?;
+        require_file(&gen_path, "generator")?;
+        let contentvec = cached_graph(&embedder, params.rnd_seed)?;
+        let rmvpe = cached_graph(&rmvpe_path, params.rnd_seed)?;
+        let generator = cached_graph(&gen_path, params.rnd_seed)?;
+        let mel_basis = cached_basis(&fixtures_dir.join("mel_basis_htk.npy"))?;
         let index = load_index(model_dir, &meta, &params)?;
         Ok(Self {
-            meta,
+            meta: (*meta).clone(),
             params,
             contentvec,
             rmvpe,
@@ -59,7 +63,7 @@ fn validate_meta(params: &Params, meta: &ModelMeta) -> Result<()> {
     Ok(())
 }
 
-fn embedder_path(share_dir: &Path, meta: &ModelMeta) -> Result<PathBuf> {
+fn embedder_path(share_dir: &Path, meta: &ModelMeta) -> Result<std::path::PathBuf> {
     match meta.embedder_method.as_str() {
         "contentvec" => Ok(share_dir.join("vec-768-layer-12.onnx")),
         other => Err(Error::model(format!(
@@ -68,10 +72,24 @@ fn embedder_path(share_dir: &Path, meta: &ModelMeta) -> Result<PathBuf> {
     }
 }
 
-fn load_index(model_dir: &Path, meta: &ModelMeta, params: &Params) -> Result<Option<IvfFlatIndex>> {
+fn require_file(path: &Path, label: &str) -> Result<()> {
+    if path.is_file() {
+        return Ok(());
+    }
+    Err(Error::model(format!(
+        "{label} model missing: {}",
+        path.display()
+    )))
+}
+
+fn load_index(
+    model_dir: &Path,
+    meta: &ModelMeta,
+    params: &Params,
+) -> Result<Option<Arc<IvfFlatIndex>>> {
     match &meta.index_path {
         Some(rel) if params.index_rate > 0.0 => {
-            let idx = IvfFlatIndex::load(&model_dir.join(rel))?;
+            let idx = cached_index(&model_dir.join(rel))?;
             if idx.d != meta.feature_dim {
                 return Err(Error::shape(format!(
                     "index dim {} != feature_dim {}",
@@ -82,14 +100,4 @@ fn load_index(model_dir: &Path, meta: &ModelMeta, params: &Params) -> Result<Opt
         }
         _ => Ok(None),
     }
-}
-
-fn load_graph(path: &Path, label: &str, seed: u64) -> Result<Graph> {
-    if !path.is_file() {
-        return Err(Error::model(format!(
-            "{label} model missing: {}",
-            path.display()
-        )));
-    }
-    Graph::from_file(path, seed)
 }

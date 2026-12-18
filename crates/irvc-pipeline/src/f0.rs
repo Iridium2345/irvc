@@ -1,16 +1,25 @@
 //! RMVPE salience decode, F0 post-processing and pitch quantization.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use irvc_backend::Backend;
 use irvc_core::{Error, Result, Tensor};
 use irvc_graph::Graph;
 
+/// Cents value of each of the 360 salience bins, built once per process.
+fn cents_table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..360)
+            .map(|k| (20.0 * k as f64 + 1_997.379_408_437_619) as f32)
+            .collect()
+    })
+}
+
 /// Cents value of each of the 360 salience bins.
 pub fn cents_mapping() -> Vec<f32> {
-    (0..360)
-        .map(|k| (20.0 * k as f64 + 1_997.379_408_437_619) as f32)
-        .collect()
+    cents_table().to_vec()
 }
 
 /// Decode salience [n_frames, 360] into F0 (Hz) with the reference thred=0.03.
@@ -22,7 +31,7 @@ pub fn decode_f0(salience: &[f32], n_frames: usize) -> Result<Vec<f32>> {
             n_frames * 360
         )));
     }
-    let cmap = cents_mapping();
+    let cmap = cents_table();
     let mut out = Vec::with_capacity(n_frames);
     for t in 0..n_frames {
         let row = &salience[t * 360..(t + 1) * 360];

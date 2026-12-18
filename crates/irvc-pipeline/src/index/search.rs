@@ -94,32 +94,20 @@ impl IvfFlatIndex {
             return Ok((dist, ids));
         }
         let nprobe = self.nprobe.max(1);
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(nq);
-        let per = nq.div_ceil(nt);
-        std::thread::scope(|s| {
-            for (ci, (dc, ic)) in dist
-                .chunks_mut(per * k)
-                .zip(ids.chunks_mut(per * k))
-                .enumerate()
-            {
-                let q_start = ci * per;
-                let q_count = dc.len() / k;
-                s.spawn(move || {
-                    for ql in 0..q_count {
-                        let q = q_start + ql;
-                        let qv = &queries[q * self.d..(q + 1) * self.d];
-                        let best = self.search_one(qv, k, nprobe);
-                        for (j, (dis, id)) in best.into_iter().enumerate() {
-                            dc[ql * k + j] = dis;
-                            ic[ql * k + j] = id;
-                        }
-                    }
-                });
+        let mut rows: Vec<Vec<(f32, i64)>> = vec![Vec::new(); nq];
+        irvc_cpu::par::par_chunks(&mut rows, |base, chunk| {
+            for (ql, slot) in chunk.iter_mut().enumerate() {
+                let q = base + ql;
+                let qv = &queries[q * self.d..(q + 1) * self.d];
+                *slot = self.search_one(qv, k, nprobe);
             }
         });
+        for (q, row) in rows.into_iter().enumerate() {
+            for (j, (dis, id)) in row.into_iter().enumerate() {
+                dist[q * k + j] = dis;
+                ids[q * k + j] = id;
+            }
+        }
         Ok((dist, ids))
     }
 
@@ -193,6 +181,56 @@ impl<'a> BlendState<'a> {
         for d0 in 0..idx.d {
             let orig = feats[base + d0];
             self.out[base + d0] = (1.0 - rate) * orig + rate * self.q[d0];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IvfFlatIndex;
+
+    fn synth_index() -> IvfFlatIndex {
+        let d = 4usize;
+        let quantizer = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let rows = vec![
+            0.1, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.2, 0.1, 0.0, 0.0, 1.1, 1.0, 1.0, 1.0, 1.5,
+            1.0, 0.0, 1.0, 1.0, 0.9, 1.1, 1.0,
+        ];
+        IvfFlatIndex {
+            d,
+            ntotal: 6,
+            nlist: 2,
+            nprobe: 2,
+            metric: 0,
+            quantizer,
+            rows,
+            ids: vec![0, 1, 2, 3, 4, 5],
+            id_to_row: vec![0, 1, 2, 3, 4, 5],
+            list_offsets: vec![0, 3, 6],
+        }
+    }
+
+    #[test]
+    fn parallel_search_matches_serial_rows() {
+        let idx = synth_index();
+        let nq = 9usize;
+        let k = 3usize;
+        let queries: Vec<f32> = (0..nq * idx.d)
+            .map(|i| ((i as f32) * 0.37).sin() + 0.2 * ((i / 4) as f32))
+            .collect();
+        let (dist, ids) = idx.search(&queries, nq, k).expect("search");
+        for q in 0..nq {
+            let qv = &queries[q * idx.d..(q + 1) * idx.d];
+            let best = idx.search_one(qv, k, idx.nprobe.max(1));
+            assert_eq!(best.len(), k, "query {q} returned {best:?}");
+            for (j, (dis, id)) in best.iter().enumerate() {
+                assert_eq!(
+                    dist[q * k + j].to_bits(),
+                    dis.to_bits(),
+                    "query {q} rank {j} distance"
+                );
+                assert_eq!(ids[q * k + j], *id, "query {q} rank {j} id");
+            }
         }
     }
 }

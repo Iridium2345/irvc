@@ -1,6 +1,7 @@
 //! STFT log-mel front-end for RMVPE (parity with torch.stft center=True).
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use irvc_core::{Error, Result};
 
@@ -86,6 +87,29 @@ pub fn load_basis(path: &Path) -> Result<Vec<f32>> {
     Ok(t.as_f32()?.to_vec())
 }
 
+/// Shared radix-2 FFT of size [`FFT_SIZE`]; the twiddle/bit-reversal tables are
+/// built once per process.
+fn shared_fft() -> Result<&'static Fft> {
+    static FFT: OnceLock<Fft> = OnceLock::new();
+    if let Some(f) = FFT.get() {
+        return Ok(f);
+    }
+    let f = Fft::new(FFT_SIZE)?;
+    Ok(FFT.get_or_init(|| f))
+}
+
+/// Hann window of length [`N_FFT`], built once per process.
+fn hann_window() -> &'static [f32] {
+    static HANN: OnceLock<Vec<f32>> = OnceLock::new();
+    HANN.get_or_init(|| {
+        (0..N_FFT)
+            .map(|i| {
+                (0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / N_FFT as f64).cos())) as f32
+            })
+            .collect()
+    })
+}
+
 /// Compute log-mel from 16 kHz audio; returns row-major [128, n_frames] and frame count.
 pub fn log_mel(audio: &[f32], basis: &[f32]) -> Result<(Vec<f32>, usize)> {
     if basis.len() != N_MEL * N_BINS {
@@ -100,10 +124,8 @@ pub fn log_mel(audio: &[f32], basis: &[f32]) -> Result<(Vec<f32>, usize)> {
         return Err(Error::params("audio too short for mel spectrogram"));
     }
     let n_frames = 1 + (padded.len() - N_FFT) / HOP;
-    let hann: Vec<f32> = (0..N_FFT)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / N_FFT as f64).cos()) as f32)
-        .collect();
-    let fft = Fft::new(FFT_SIZE)?;
+    let hann = hann_window();
+    let fft = shared_fft()?;
     let mut frame = vec![0.0f32; FFT_SIZE];
     let mut re = vec![0.0f32; FFT_SIZE];
     let mut im = vec![0.0f32; FFT_SIZE];

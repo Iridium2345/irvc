@@ -28,12 +28,12 @@ struct AxisSpec {
 }
 
 pub(super) struct Phase {
-    ph: usize,
-    pw: usize,
-    a_h: usize,
-    a_w: usize,
-    taps_h: Vec<Tap>,
-    taps_w: Vec<Tap>,
+    pub(super) ph: usize,
+    pub(super) pw: usize,
+    pub(super) a_h: usize,
+    pub(super) a_w: usize,
+    pub(super) taps_h: Vec<Tap>,
+    pub(super) taps_w: Vec<Tap>,
 }
 
 impl Phase {
@@ -126,38 +126,6 @@ impl Job<'_, '_> {
         self.g.cin_pg * self.ph.taps_h.len() * self.ph.taps_w.len()
     }
 
-    /// Phase weights `[cout_g, K]`, `K = cin_pg * taps_h * taps_w`.
-    ///
-    /// The ONNX layout is `[cin, cout, kh, kw]`, so the taps of one input
-    /// channel are `kw`-strided rows in `ws`; gathering them one output
-    /// channel at a time writes a contiguous `k_len` run per channel, which is
-    /// what the product reads (`a_row = k_len`).
-    fn weights(&self) -> Vec<f32> {
-        let (th, tw) = (self.ph.taps_h.len(), self.ph.taps_w.len());
-        let (cout_g, k_len) = (self.g.cout_g, self.k_len());
-        let mut wp = vec![0.0f32; cout_g * k_len];
-        let khw = self.g.kh * self.g.kw;
-        let taps: Vec<(usize, usize)> = self
-            .ph
-            .taps_h
-            .iter()
-            .flat_map(|th_| self.ph.taps_w.iter().map(move |tw_| (th_.ki, tw_.ki)))
-            .collect();
-        let cin_pg = self.g.cin_pg;
-        for co in 0..cout_g {
-            let dst = &mut wp[co * k_len..(co + 1) * k_len];
-            for ci in 0..cin_pg {
-                let ci_g = self.gi * cin_pg + ci;
-                let base = (ci_g * cout_g + co) * khw;
-                let out = &mut dst[ci * th * tw..][..th * tw];
-                for (o, &(ki, kj)) in out.iter_mut().zip(&taps) {
-                    *o = self.g.ws[base + ki * self.g.kw + kj];
-                }
-            }
-        }
-        wp
-    }
-
     fn fill_row(&self, row: usize, dst: &mut [f32]) {
         let g = self.g;
         let (th, tw) = (self.ph.taps_h.len(), self.ph.taps_w.len());
@@ -212,12 +180,12 @@ impl Job<'_, '_> {
         if self.ph.taps_w.is_empty() {
             return Ok(());
         }
-        let wp = self.weights();
+        let wp = super::deconv2d_weight::phase_weights(self.g, self.gi, self.ph);
         let panel = self.panel();
         let npos = self.ph.npos();
         let mut tmp = vec![0.0f32; self.g.cout_g * npos];
         let p = Product {
-            a: &wp,
+            a: wp.as_slice(),
             a_row: self.k_len(),
             a_k: 1,
             b: &panel,

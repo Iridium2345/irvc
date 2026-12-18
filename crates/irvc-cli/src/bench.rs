@@ -53,9 +53,10 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
     let cpu = CpuBackend;
     let vk = open_backend(&opts.backend)?;
     let (cv_b, f0_b, gen_b) = stage_backends(&opts.backend, &cpu, vk.as_ref());
-    let cv = Graph::from_file(&opts.share_dir.join("vec-768-layer-12.onnx"), 42)?;
-    let rmvpe = Graph::from_file(&opts.share_dir.join("rmvpe.onnx"), 42)?;
-    let generator = Graph::from_file(&opts.model_dir.join("linxi.onnx"), 42)?;
+    let cv =
+        irvc_pipeline::pipeline::cached_graph(&opts.share_dir.join("vec-768-layer-12.onnx"), 42)?;
+    let rmvpe = irvc_pipeline::pipeline::cached_graph(&opts.share_dir.join("rmvpe.onnx"), 42)?;
+    let generator = irvc_pipeline::pipeline::cached_graph(&opts.model_dir.join("linxi.onnx"), 42)?;
     let cv_ms = bench_stage(
         "contentvec",
         &cv,

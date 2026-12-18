@@ -1,14 +1,18 @@
 //! Offline voice-conversion pipeline: ContentVec + RMVPE + index + generator + post.
 
+mod cache;
 mod convert;
 mod hop;
 mod load;
 mod stages;
 
+use std::sync::Arc;
+
 use crate::config::{ModelMeta, Params};
 use crate::index::IvfFlatIndex;
 use irvc_graph::Graph;
 
+pub use cache::{cached_basis, cached_graph, cached_index, cached_meta, clear as clear_caches};
 pub use hop::{HopPipeline, HopResult};
 
 pub(super) const PAD_SECONDS: usize = 3;
@@ -74,12 +78,15 @@ pub struct ConvertResult {
 }
 
 /// Loaded offline pipeline (three graphs + mel basis + optional index).
+///
+/// The graphs, mel basis and index are process-local cached artefacts shared
+/// through `Arc`; see [`cache`].
 pub struct OfflinePipeline {
     pub meta: ModelMeta,
     pub params: Params,
-    pub contentvec: Graph,
-    pub rmvpe: Graph,
-    pub generator: Graph,
-    pub mel_basis: Vec<f32>,
-    pub index: Option<IvfFlatIndex>,
+    pub contentvec: Arc<Graph>,
+    pub rmvpe: Arc<Graph>,
+    pub generator: Arc<Graph>,
+    pub mel_basis: Arc<Vec<f32>>,
+    pub index: Option<Arc<IvfFlatIndex>>,
 }

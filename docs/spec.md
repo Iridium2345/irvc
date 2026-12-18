@@ -1,6 +1,6 @@
 # 规格：Iridium-RVC-v2 离线变声管线与计算后端抽象
 
-> 状态：已确认（2026-12-18）；2026-12-19 新增「完整离线推理管线」一节，其条款覆盖旧版与之冲突的句子（高通、参数来源、接口与不做）。
+> 状态：已确认（2026-12-18）；2026-12-19 新增「完整离线推理管线」与「进程内产物缓存与派生表复用」两节。
 
 ## 行为
 
@@ -48,6 +48,15 @@
 - **补齐 Applio 参数，全部接入（每项独立可关）**：`highpass`（默认开）、`f0_autotune` / `f0_autotune_strength`（把 F0 吸附到最近音名，按强度线性混合）、`proposed_pitch` / `proposed_pitch_threshold`（低于阈值的帧按阈值上移）、`clean_audio` / `clean_strength`（降噪）、`post_process`（效果链：reverb / limiter / compressor / gain / delay 等最常用几项）、`resample_sr`（输出重采样到指定采样率，>0 且 ≥16000 时生效）、`export_format`（WAV/MP3/FLAC 转码）、`sid`（多说话人 id；单人模型接受但无影响）。除 `highpass` 外默认全部关，不打开时输出与参考一致。
 - **范围**：本轮只做离线管线的补全与可调；**实时（里程碑 2）留到下一轮**。`split_audio`（按静音切分）不做。
 - **质量不变量**：开启任何参数后，同一输入、同一种子在同一后端上仍 bitwise 确定；同一阶段在后端间仍 B1 阈值内一致；所有参数非法值显式报错（范围/类型），不静默回退。
+
+### 进程内产物缓存与派生表复用（2026-12-19 提案，已拍板）
+
+- **产物常驻**：同一进程内重复构建同一组模型产物（三张图 ContentVec / RMVPE / generator、Faiss index、模型元数据、mel basis）时只加载一次；后续加载复用同一份内存对象，不重新解析文件。键含文件路径、大小、修改时间与（图的）随机种子；任一变化则重新加载。图对象被缓存后其设备常驻权重与小型常量缓存一并跨调用复用。
+- **bench 不重复加载**：`bench --scenario realtime` 一次运行内，同一模型文件的三张图只解析一次（阶段计时与流水线口径共用同一份图对象）。
+- **派生表复用（与输入无关）**：重采样的滤波器系数按 `(in_sr, out_sr)` 与分数相位缓存并复用，结果与原实现逐位相同；CPU ConvTranspose（1D / 2D）打包后的权重按（权重张量 + 形状 + 属性几何）缓存并复用，结果逐位相同；STFT 的 twiddle/bit-reversal、Hann 窗、F0 的 cents 映射一次性构建并复用；Faiss 检索复用进程级工作线程池（不每次调用新建线程）。
+- **不缓存输入相关结果**：特征、hop 输出、音频等依赖输入的结果不进缓存。
+- **有界与可失效**：各类缓存条目数有上限，超出按插入顺序淘汰；缓存失效或淘汰后重新计算，结果不变。提供清空进程内缓存的库入口（不新增 CLI 选项）。
+- **并发与行为不变**：同一份缓存对象可被多线程同时使用（既有 `Graph` 并发约定不变）；所有 golden、阶段一致性、cpu 确定性、错误语义、`convert`/`bench` 的 CLI 与输出格式不变。
 
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `irvc-v2.toml`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
@@ -124,4 +133,6 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
 - 不兼容已删除旧项目 `Iridium-RVC-rs` 的 crate/配置/CLI。
 
 ## 落地后改纲要的句子
-- 无（新项目；规格确认后创建纲要）。
+- 「现状」加载与性能数值：补进程内产物缓存（重复构建管线不再重读模型/index）与派生表缓存（resample 相位表、deconv 打包、FFT/cents 表、index 线程池）的实测前后数值。
+- 「模块」节：`irvc-pipeline` 增加进程内产物缓存与 resample 相位表；`irvc-cpu` 增加 deconv 打包缓存与通用并行分块；`irvc-cli` bench 复用缓存图对象。
+- 「未决」节：删掉已实现的候选（resample 相位表、deconv 打包缓存、FFT/常量、index 线程），记录其余候选的新排序。

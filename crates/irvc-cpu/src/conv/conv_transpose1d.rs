@@ -97,7 +97,7 @@ pub(super) fn conv_transpose1d(
         let xb = &xs[ni * cin * l_in..(ni + 1) * cin * l_in];
         let xpad = pad_input(xb, cin, l_in, &geom);
         let yb = &mut y[ni * cout * l_out..(ni + 1) * cout * l_out];
-        run_batch(yb, &xpad, &wp, bs, &ctx)?;
+        run_batch(yb, &xpad, wp.as_slice(), bs, &ctx)?;
     }
     Tensor::new_f32(vec![n, cout, l_out], y)
 }
