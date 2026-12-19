@@ -116,10 +116,15 @@ pub(crate) fn run_convert(args: &[String]) -> Result<i32> {
         .output
         .clone()
         .ok_or_else(|| Error::params("convert requires --output <wav>"))?;
-    let model_dir = a
-        .model_dir
-        .clone()
-        .unwrap_or_else(|| default_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi"));
+    let config_path = a.config.clone().unwrap_or_else(default_config_path);
+    let params = load_params(&config_path, &a)?;
+    let model_dir = a.model_dir.clone().unwrap_or_else(|| {
+        if params.model_dir.is_empty() {
+            default_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi")
+        } else {
+            PathBuf::from(&params.model_dir)
+        }
+    });
     let share_dir = a
         .share_dir
         .clone()
@@ -129,8 +134,6 @@ pub(crate) fn run_convert(args: &[String]) -> Result<i32> {
         None => BackendChoice::Auto,
     };
     let vk = open_vulkan(choice)?;
-    let config_path = a.config.clone().unwrap_or_else(default_config_path);
-    let params = load_params(&config_path, &a)?;
     let fixtures_dir = irvc_pipeline::fixtures_for(&config_path);
     let (sr, samples) = wav::read_wav(&input)?;
     let t0 = Instant::now();

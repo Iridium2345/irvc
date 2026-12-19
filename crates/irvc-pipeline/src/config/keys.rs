@@ -5,6 +5,7 @@ use irvc_core::{Error, Result};
 use super::toml;
 use crate::export::ExportFormat;
 use crate::post_fx::{Compressor, Delay, Limiter, PostFx, Reverb};
+use crate::post_lp::Lowpass;
 
 use super::Params;
 
@@ -16,6 +17,7 @@ pub(super) struct FxOn {
     pub(super) gain: bool,
     pub(super) compressor: bool,
     pub(super) delay: bool,
+    pub(super) lowpass: bool,
 }
 
 pub(super) fn set_core(p: &mut Params, key: &str, v: toml::Value) -> Result<()> {
@@ -43,6 +45,9 @@ pub(super) fn set_core(p: &mut Params, key: &str, v: toml::Value) -> Result<()> 
             p.export_format = ExportFormat::parse(&v.into_string(key)?)?;
         }
         "sid" => p.sid = v.into_i64(key)?,
+        "model_dir" => p.model_dir = v.into_string(key)?,
+        "model_path" => p.model_path = v.into_string(key)?,
+        "index_path" => p.index_path = v.into_string(key)?,
         "rt_window_ms" => p.rt_window_ms = int_u32(v, key)?,
         "rt_hop_ms" => p.rt_hop_ms = int_u32(v, key)?,
         "rt_right_ctx_ms" => p.rt_right_ctx_ms = int_u32(v, key)?,
@@ -95,6 +100,7 @@ pub(super) fn set_post(
         "gain" => on.gain = v.into_bool(key)?,
         "compressor" => on.compressor = v.into_bool(key)?,
         "delay" => on.delay = v.into_bool(key)?,
+        "lowpass" => on.lowpass = v.into_bool(key)?,
         other => set_post_param(p, other, v, key)?,
     }
     Ok(())
@@ -122,6 +128,7 @@ fn set_post_param(p: &mut Params, rest: &str, v: toml::Value, key: &str) -> Resu
         ("delay", "seconds") => p.post.delay.get_or_insert_default().delay_seconds = f,
         ("delay", "feedback") => p.post.delay.get_or_insert_default().feedback = f,
         ("delay", "mix") => p.post.delay.get_or_insert_default().mix = f,
+        ("lowpass", "hz") => p.post.lowpass.get_or_insert_default().cutoff_hz = f,
         ("gain", "db") => p.post.gain_db = Some(f),
         _ => return Err(Error::params(format!("unknown config key `{key}`"))),
     }
@@ -137,6 +144,7 @@ pub(super) fn default_fx() -> PostFx {
         gain_db: Some(0.0),
         compressor: Some(Compressor::default()),
         delay: Some(Delay::default()),
+        lowpass: Some(Lowpass::default()),
     }
 }
 

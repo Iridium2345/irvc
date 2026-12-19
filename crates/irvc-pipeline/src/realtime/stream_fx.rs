@@ -3,12 +3,13 @@
 //! Each effect keeps its own state across `process` calls, so chunked
 //! processing produces the same samples as running the whole-buffer
 //! [`crate::post_fx::apply`] over the concatenated chunks. The order of
-//! operations is identical: reverb, limiter, gain, compressor, delay.
+//! operations is identical: reverb, limiter, gain, compressor, delay, lowpass.
 //!
 //! Reference implementation (comb/allpass tunings and formulas) mirrors
 //! `post_fx`.
 
 use crate::post_fx::{Compressor, Delay, Limiter, PostFx, Reverb};
+use crate::post_lp::LpState;
 
 const COMB_TUNINGS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
 const ALLPASS_TUNINGS: [usize; 4] = [556, 441, 341, 225];
@@ -168,6 +169,7 @@ pub struct StreamFx {
     gain: Option<f32>,
     compressor: Option<CompressorState>,
     delay: Option<DelayState>,
+    lowpass: Option<LpState>,
 }
 
 impl StreamFx {
@@ -179,6 +181,7 @@ impl StreamFx {
             gain: fx.gain_db.map(|db| 10f32.powf(db / 20.0)),
             compressor: fx.compressor.as_ref().map(|p| CompressorState::new(p, sr)),
             delay: fx.delay.as_ref().map(|p| DelayState::new(p, sr)),
+            lowpass: fx.lowpass.as_ref().map(|p| LpState::new(p, sr)),
         }
     }
 
@@ -200,6 +203,9 @@ impl StreamFx {
         }
         if let Some(d) = self.delay.as_mut() {
             d.process(x);
+        }
+        if let Some(l) = self.lowpass.as_mut() {
+            l.process(x);
         }
     }
 }

@@ -211,6 +211,7 @@ fn offline_extra_params_end_to_end() -> Result<()> {
         gain_db: Some(1.0),
         compressor: Some(Default::default()),
         delay: Some(Default::default()),
+        ..Default::default()
     };
     let fx = run_with(ep)?;
     assert_ne!(fx.samples, plain.samples, "clean/post must change output");

@@ -5,10 +5,12 @@ use std::time::Instant;
 
 use irvc_core::Result;
 
+use super::gate::GateHist;
 use super::ring::SampleRing;
 use super::state::HopCtrl;
 use super::stats::Stats;
 use super::vad::Vad;
+use super::xfade::{blend_crossfade, crossfade_len};
 
 /// Engine geometry and gate settings (all lengths in ms / samples).
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +87,7 @@ pub struct StreamEngine<F: FnMut(&[f32]) -> Result<Vec<f32>>> {
     history: Vec<f32>,
     window_fn: F,
     vad: Option<Vad>,
+    gate: GateHist,
     prev_tail: Vec<f32>,
     hop: HopCtrl,
     stats: Stats,
@@ -102,6 +105,7 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
             history: Vec::new(),
             window_fn,
             vad,
+            gate: GateHist::new(),
             prev_tail: Vec::new(),
             hop: HopCtrl::new(cfg.hop_ms, cfg.min_hop_ms, cfg.max_hop_ms),
             stats: Stats::default(),
@@ -116,9 +120,12 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
     /// Push one input block; returns the emitted output samples (0 or more
     /// hops' worth). Panics when the pending backlog exceeds the gate.
     pub fn push_block(&mut self, block: &[f32], arrival: Instant) -> Result<Vec<f32>> {
+        let start_abs = self.ring.base() + self.ring.len() as u64;
         self.ring.push(block, arrival);
         if let Some(v) = self.vad.as_mut() {
-            v.update(block);
+            let voiced = v.update(block);
+            let end_abs = self.ring.base() + self.ring.len() as u64;
+            self.gate.record(start_abs, end_abs, voiced);
         }
         let w = self.cfg.window_samples();
         let need = w + self.cfg.front_pad_samples();
@@ -145,6 +152,13 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
     fn hop_samples(&self) -> usize {
         let h = ms_to_samples(self.hop.hop_ms(), self.cfg.sample_rate);
         h.min(self.cfg.window_samples()).max(1)
+    }
+
+    /// Gate decision for the chunk `[start, end)`: voiced when any input block
+    /// overlapping the chunk was speech-like when it arrived (recorded
+    /// per-block, not the latest state, because the ring holds lookahead).
+    fn gate_voiced(&self, start: u64, end: u64) -> bool {
+        self.vad.is_none() || self.gate.voiced(start, end)
     }
 
     /// Analysis span: front pad of history, the window, and front pad of
@@ -184,7 +198,8 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
             ))
         })?;
         let pad = self.cfg.front_pad_samples();
-        let voiced = self.vad.as_ref().is_none_or(|v| v.voiced());
+        let start = self.ring.base() + ctx as u64;
+        let voiced = self.gate_voiced(start, start + hop as u64);
         let t0 = Instant::now();
         let y = if voiced {
             let span = self.window_span(w, pad);
@@ -216,28 +231,10 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
         }
         self.remember_history(hop);
         self.ring.discard(hop);
+        self.gate.trim(self.ring.base());
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.stats.hop_wall_ms.push(wall_ms);
         self.hop.observe(wall_ms);
         Ok(chunk)
-    }
-}
-
-/// Crossfade span: previous window's tail and the current chunk's head, both
-/// at most `hop` and `ctx` long.
-fn crossfade_len(w: usize, hop: usize, ctx: usize) -> usize {
-    let avail = w.saturating_sub(ctx + hop);
-    ctx.min(hop).min(avail)
-}
-
-/// Blend `chunk[..f]` with the previous window's tail: weight `i / f` moves
-/// from the previous value to the current one. Equal samples stay exact (no
-/// rounding when the two windows already agree).
-fn blend_crossfade(chunk: &mut [f32], prev: &[f32], f: usize) {
-    for i in 0..f {
-        if prev[i] != chunk[i] {
-            let t = i as f32 / f as f32;
-            chunk[i] = prev[i] * (1.0 - t) + chunk[i] * t;
-        }
     }
 }

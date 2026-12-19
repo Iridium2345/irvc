@@ -18,6 +18,7 @@ use irvc_graph::Graph;
 
 pub use cache::{cached_basis, cached_graph, cached_index, cached_meta, clear as clear_caches};
 pub use hop::{HopPipeline, HopResult};
+pub use load::generator_path;
 
 pub(super) const PAD_SECONDS: usize = 3;
 pub(super) const HUBERT_SR: u32 = 16000;

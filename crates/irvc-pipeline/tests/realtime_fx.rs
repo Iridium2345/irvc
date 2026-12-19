@@ -1,6 +1,6 @@
 //! Streaming post-effect state tests: chunked processing matches whole apply.
 
-use irvc_pipeline::post_fx::{self, Compressor, Delay, Limiter, PostFx, Reverb};
+use irvc_pipeline::post_fx::{self, Compressor, Delay, Limiter, Lowpass, PostFx, Reverb};
 use irvc_pipeline::realtime::stream_fx::StreamFx;
 
 fn signal(n: usize) -> Vec<f32> {
@@ -19,6 +19,7 @@ fn full_fx() -> PostFx {
         gain_db: Some(-3.0),
         compressor: Some(Compressor::default()),
         delay: Some(Delay::default()),
+        lowpass: Some(Lowpass::default()),
     }
 }
 

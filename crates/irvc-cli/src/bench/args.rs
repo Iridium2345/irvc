@@ -31,6 +31,7 @@ impl Scenario {
 
 pub(super) struct Options {
     pub(super) model_dir: PathBuf,
+    pub(super) model_dir_set: bool,
     pub(super) share_dir: PathBuf,
     pub(super) config: PathBuf,
     pub(super) backend: String,
@@ -44,6 +45,7 @@ pub(super) struct Options {
 pub(super) fn parse_options(args: &[String]) -> Result<Options> {
     let mut opts = Options {
         model_dir: default_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi"),
+        model_dir_set: false,
         share_dir: default_dir("IRVC_V2_SHARE_DIR", "../deploy/onnx-e2e"),
         config: default_dir("IRVC_V2_CONFIG", "irvc-v2.toml"),
         backend: "cpu".to_string(),
@@ -64,7 +66,10 @@ pub(super) fn parse_options(args: &[String]) -> Result<Options> {
 
 fn parse_option(opts: &mut Options, args: &[String], i: &mut usize) -> Result<()> {
     match args[*i].as_str() {
-        "--model-dir" => opts.model_dir = arg_val(args, i, "--model-dir")?.into(),
+        "--model-dir" => {
+            opts.model_dir = arg_val(args, i, "--model-dir")?.into();
+            opts.model_dir_set = true;
+        }
         "--share-dir" => opts.share_dir = arg_val(args, i, "--share-dir")?.into(),
         "--params" => return Err(Error::params("--params was replaced by --config <toml>")),
         "--config" => opts.config = arg_val(args, i, "--config")?.into(),

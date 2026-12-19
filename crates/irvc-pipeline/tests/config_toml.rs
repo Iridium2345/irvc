@@ -30,6 +30,9 @@ fn defaults_match_spec() {
     assert_eq!(p.export_format, ExportFormat::Wav);
     assert_eq!(p.sid, 0);
     assert!(p.rt_vad, "VAD gating defaults on");
+    assert_eq!(p.model_dir, "");
+    assert_eq!(p.model_path, "");
+    assert_eq!(p.index_path, "");
     assert!((p.rt_vad_threshold_low - 2.0).abs() < 1e-6);
     assert!((p.rt_vad_threshold_high - 4.0).abs() < 1e-6);
     assert!((p.client_input_gain - 1.0).abs() < 1e-6);
@@ -49,7 +52,10 @@ clean_audio = true\n\
 clean_strength = 0.25\n\
 resample_sr = 44100\n\
 export_format = \"FLAC\"\n\
-sid = 1\n";
+sid = 1\n\
+model_dir = \"/tmp/m\"\n\
+model_path = \"gen.onnx\"\n\
+index_path = \"idx.index\"\n";
     let p = Params::from_toml(text).expect("valid toml");
     assert_eq!(p.pitch, -5);
     assert!(!p.highpass);
@@ -62,6 +68,9 @@ sid = 1\n";
     assert_eq!(p.resample_sr, 44100);
     assert_eq!(p.export_format, ExportFormat::Flac);
     assert_eq!(p.sid, 1);
+    assert_eq!(p.model_dir, "/tmp/m");
+    assert_eq!(p.model_path, "gen.onnx");
+    assert_eq!(p.index_path, "idx.index");
     // untouched keys keep defaults
     assert_eq!(p.filter_radius, 5);
     assert!((p.index_rate - 0.5).abs() < 1e-6);
@@ -85,7 +94,9 @@ post_compressor_ratio = 4.0\n\
 post_delay = true\n\
 post_delay_seconds = 0.25\n\
 post_delay_feedback = 0.2\n\
-post_delay_mix = 0.3\n";
+post_delay_mix = 0.3\n\
+post_lowpass = true\n\
+post_lowpass_hz = 6000.0\n";
     let p = Params::from_toml(text).expect("valid toml");
     assert!(p.post_process);
     let fx = p.post;
@@ -97,6 +108,7 @@ post_delay_mix = 0.3\n";
     assert!((d.delay_seconds - 0.25).abs() < 1e-6);
     assert!((d.feedback - 0.2).abs() < 1e-6);
     assert!((d.mix - 0.3).abs() < 1e-6);
+    assert!((fx.lowpass.unwrap().cutoff_hz - 6000.0).abs() < 1e-6);
     p.validate_config().expect("fx config is valid");
 }
 
@@ -142,6 +154,10 @@ fn out_of_range_values_are_params_errors() {
         "resample_sr = 8000\n",
         "post_process = true\npost_reverb = true\npost_reverb_room_size = 2.0\n",
         "post_process = true\npost_delay = true\npost_delay_mix = -1.0\n",
+        "post_process = true\npost_lowpass = true\npost_lowpass_hz = 0.0\n",
+        "post_process = true\npost_lowpass = true\npost_lowpass_hz = -100.0\n",
+        "post_process = true\npost_lowpass = true\npost_lowpass_hz = 20000.0\n",
+        "post_process = true\npost_lowpass = true\npost_lowpass_hz = nan\n",
     ] {
         let res = Params::from_toml(text).and_then(|p| p.validate_config());
         let err = res.expect_err(text);
@@ -188,6 +204,8 @@ fn effect_switches_require_post_process_and_params_stay_validated() {
     let err = Params::from_toml("post_reverb = true\n").unwrap_err();
     assert!(matches!(err, Error::Params(_)), "got {err:?}");
     let err = Params::from_toml("post_reverb_room_size = 2.0\n").unwrap_err();
+    assert!(matches!(err, Error::Params(_)), "got {err:?}");
+    let err = Params::from_toml("post_lowpass = true\n").unwrap_err();
     assert!(matches!(err, Error::Params(_)), "got {err:?}");
 }
 

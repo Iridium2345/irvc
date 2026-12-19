@@ -16,6 +16,7 @@ pub mod numpy_rng;
 pub mod pipeline;
 pub mod post;
 pub mod post_fx;
+pub mod post_lp;
 pub mod protect;
 pub mod realtime;
 pub mod resample;

@@ -81,10 +81,13 @@ fn load(args: &ServeArgs) -> Result<(Params, OfflinePipeline, EngineConfig, Stri
     let cfg_path = args.config.clone().unwrap_or_else(config_path);
     let params = Params::from_file(&cfg_path)?;
     params.validate_config()?;
-    let model_dir = args
-        .model_dir
-        .clone()
-        .unwrap_or_else(|| env_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi"));
+    let model_dir = args.model_dir.clone().unwrap_or_else(|| {
+        if params.model_dir.is_empty() {
+            env_dir("IRVC_V2_MODEL_DIR", "../output_model/onnx/linxi")
+        } else {
+            PathBuf::from(&params.model_dir)
+        }
+    });
     let share_dir = args
         .share_dir
         .clone()

@@ -26,7 +26,7 @@ impl OfflinePipeline {
         validate_meta(&params, &meta)?;
         let embedder = embedder_path(share_dir, &meta)?;
         let rmvpe_path = share_dir.join("rmvpe.onnx");
-        let gen_path = model_dir.join(&meta.model_path);
+        let gen_path = gen_path(model_dir, &meta, &params);
         require_file(&embedder, "contentvec")?;
         require_file(&rmvpe_path, "rmvpe")?;
         require_file(&gen_path, "generator")?;
@@ -82,12 +82,31 @@ fn require_file(path: &Path, label: &str) -> Result<()> {
     )))
 }
 
+fn gen_path(model_dir: &Path, meta: &ModelMeta, params: &Params) -> std::path::PathBuf {
+    if params.model_path.is_empty() {
+        model_dir.join(&meta.model_path)
+    } else {
+        model_dir.join(&params.model_path)
+    }
+}
+
+/// Generator ONNX path resolved from `model.toml` plus the config overrides.
+pub fn generator_path(model_dir: &Path, params: &Params) -> Result<std::path::PathBuf> {
+    let meta = cached_meta(&model_dir.join("model.toml"))?;
+    Ok(gen_path(model_dir, &meta, params))
+}
+
 fn load_index(
     model_dir: &Path,
     meta: &ModelMeta,
     params: &Params,
 ) -> Result<Option<Arc<IvfFlatIndex>>> {
-    match &meta.index_path {
+    let rel = if params.index_path.is_empty() {
+        meta.index_path.clone()
+    } else {
+        Some(params.index_path.clone())
+    };
+    match &rel {
         Some(rel) if params.index_rate > 0.0 => {
             let idx = cached_index(&model_dir.join(rel))?;
             if idx.d != meta.feature_dim {

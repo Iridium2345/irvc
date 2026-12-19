@@ -70,8 +70,22 @@ fn validate_dynamics(fx: &PostFx) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_fx(fx: &PostFx) -> Result<()> {
+fn validate_lowpass(fx: &PostFx, sample_rate: u32) -> Result<()> {
+    if let Some(lp) = &fx.lowpass {
+        let nyq = sample_rate as f32 / 2.0;
+        if !(lp.cutoff_hz > 0.0 && lp.cutoff_hz.is_finite() && lp.cutoff_hz < nyq) {
+            return Err(Error::params(format!(
+                "post_lowpass_hz {} must be > 0 and < sample_rate/2 ({nyq})",
+                lp.cutoff_hz
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_fx(fx: &PostFx, sample_rate: u32) -> Result<()> {
     validate_reverb(fx)?;
     validate_limiter_gain(fx)?;
-    validate_dynamics(fx)
+    validate_dynamics(fx)?;
+    validate_lowpass(fx, sample_rate)
 }

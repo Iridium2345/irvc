@@ -198,3 +198,51 @@ fn vad_silence_skips_window_function_and_emits_zeros() {
     }
     assert!(calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
+
+#[test]
+fn vad_gate_does_not_drop_speech_before_a_pause() {
+    // 48 kHz, 2 s window, 1.2 s hop, 200 ms right context, 700 ms front pad:
+    // the ring holds 900 ms of lookahead beyond the emitted chunk, so gating
+    // on the latest block would zero a hop that still contains speech.
+    let sr = 48000u32;
+    let c = EngineConfig {
+        sample_rate: sr,
+        window_ms: 2000,
+        hop_ms: 1200,
+        right_ctx_ms: 200,
+        front_pad_ms: 700,
+        block_ms: 50,
+        min_hop_ms: 0,
+        max_hop_ms: 0,
+        backlog_limit_ms: 30_000.0,
+        vad: true,
+        vad_low: 2.0,
+        vad_high: 4.0,
+    };
+    let pad = c.front_pad_samples();
+    let w = c.window_samples();
+    let mut eng = StreamEngine::new(c, move |span: &[f32]| -> Result<Vec<f32>> {
+        Ok(span[pad..pad + w].to_vec())
+    });
+    let n = sr as usize;
+    let mut input: Vec<f32> = (0..n)
+        .map(|i| 0.0003 * ((i as f32 * 12.9898).sin() * 43758.547).fract())
+        .collect();
+    input.extend((0..n * 2).map(|i| {
+        let t = i as f32 / sr as f32;
+        let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 4.0 * t).sin();
+        0.05 * env * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+    }));
+    input.extend((0..n * 2).map(|i| 0.0003 * ((i as f32 * 12.9898).sin() * 43758.547).fract()));
+    let block = c.block_samples();
+    let mut out = Vec::new();
+    for b in input.chunks(block) {
+        out.extend(eng.push_block(b, Instant::now()).expect("push"));
+    }
+    let ctx = w - c.hop_samples() - c.right_ctx_samples();
+    let len = out.len().min(input.len() - ctx);
+    let dropped = (0..len)
+        .filter(|&i| input[ctx + i].abs() > 0.005 && out[i].abs() < 1e-6)
+        .count();
+    assert_eq!(dropped, 0, "VAD gate dropped speech samples");
+}

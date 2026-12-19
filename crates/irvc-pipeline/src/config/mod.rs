@@ -44,6 +44,9 @@ pub struct Params {
     pub resample_sr: u32,
     pub export_format: ExportFormat,
     pub sid: i64,
+    pub model_dir: String,
+    pub model_path: String,
+    pub index_path: String,
     pub rt_window_ms: u32,
     pub rt_hop_ms: u32,
     pub rt_right_ctx_ms: u32,
@@ -69,8 +72,8 @@ pub struct Params {
     pub client_input_gain: f32,
 }
 
-impl Default for Params {
-    fn default() -> Self {
+macro_rules! default_params_fields {
+    () => {
         Self {
             pitch: 9,
             index_rate: 0.5,
@@ -95,6 +98,9 @@ impl Default for Params {
             resample_sr: 0,
             export_format: ExportFormat::Wav,
             sid: 0,
+            model_dir: String::new(),
+            model_path: String::new(),
+            index_path: String::new(),
             rt_window_ms: 1200,
             rt_hop_ms: 400,
             rt_right_ctx_ms: 50,
@@ -119,6 +125,12 @@ impl Default for Params {
             client_stream_id: 1,
             client_input_gain: 1.0,
         }
+    };
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        default_params_fields!()
     }
 }
 
@@ -140,13 +152,13 @@ impl Params {
                 set_core(&mut p, &key, value)?;
             }
         }
-        let any_fx = on.reverb || on.limiter || on.gain || on.compressor || on.delay;
+        let any_fx = on.reverb || on.limiter || on.gain || on.compressor || on.delay || on.lowpass;
         if any_fx && !p.post_process {
             return Err(Error::params(
                 "post_* effect switches require post_process = true",
             ));
         }
-        validate_fx(&p.post)?;
+        validate_fx(&p.post, p.sample_rate)?;
         p.post.reverb = on.reverb.then_some(p.post.reverb.unwrap_or_default());
         p.post.limiter = on.limiter.then_some(p.post.limiter.unwrap_or_default());
         p.post.gain_db = on.gain.then(|| p.post.gain_db.unwrap_or(0.0));
@@ -154,12 +166,13 @@ impl Params {
             .compressor
             .then_some(p.post.compressor.unwrap_or_default());
         p.post.delay = on.delay.then_some(p.post.delay.unwrap_or_default());
+        p.post.lowpass = on.lowpass.then_some(p.post.lowpass.unwrap_or_default());
         Ok(p)
     }
 
     pub fn validate_config(&self) -> Result<()> {
         self.validate()?;
-        validate_fx(&self.post)?;
+        validate_fx(&self.post, self.sample_rate)?;
         validate_extra(self)
     }
 }

@@ -145,7 +145,7 @@ WAV (tgt_sr)
 
 ### 流程
 
-1. `OfflinePipeline::load` 经 `pipeline::cache` 取产物：对每个输入文件取 `Stamp { path（canonical）, len, mtime 纳秒 }`，图另加 `rng_seed` 组成键；命中直接返回 `Arc`；未命中在锁外加载再插入。四类缓存各自有容量常量（图 8、index 2、模型元数据 8、mel basis 4），超出按插入顺序淘汰最旧项；锁只包住表操作，不包文件 IO 与解析。
+1. `OfflinePipeline::load` 经 `pipeline::cache` 取产物：先读 `model_dir/model.toml`，再按配置覆盖（`params.model_path` 非空覆盖生成器 ONNX 路径、`params.index_path` 非空覆盖索引路径，相对路径相对 `model_dir`，空串沿用 `model.toml`）；对每个输入文件取 `Stamp { path（canonical）, len, mtime 纳秒 }`，图另加 `rng_seed` 组成键；命中直接返回 `Arc`；未命中在锁外加载再插入。四类缓存各自有容量常量（图 8、index 2、模型元数据 8、mel basis 4），超出按插入顺序淘汰最旧项；锁只包住表操作，不包文件 IO 与解析。
 2. `OfflinePipeline` 的 `contentvec`/`rmvpe`/`generator` 改为 `Arc<Graph>`，`mel_basis` 为 `Arc<Vec<f32>>`，`index` 为 `Option<Arc<IvfFlatIndex>>`，`meta` 仍按值保存（经缓存取得后克隆）。缓存 `Arc<Graph>` 即同时复用图内的设备常驻权重与小型常量缓存。
 3. `bench` 的三次阶段加载改为同一个 `cached_graph(path, 42)`；`bench_pipeline` 的 `OfflinePipeline::load` 走同一缓存，`--config` 种子为 42 时三次阶段加载与流水线加载共用同一批 Graph 实例（同一次 bench 三张图只读一遍）。
 4. `clear_caches()` 清空四类产物缓存、resample 表，并调用 `irvc_cpu::conv::clear_pack_cache()`。测试用它隔离状态，长驻进程可用它释放内存。
@@ -214,7 +214,7 @@ WAV (tgt_sr)
    - `f0_autotune` / `f0_autotune_strength`：`run_f0` 中 median 滤波后、量化前，逐帧把 pitchf 按 Applio `note_dict`（C2..C6，A4=440）吸附并按 strength 线性混合；autotune 开启时按 Applio 分支不乘 `pitch` 半音。
    - `proposed_pitch` / `proposed_pitch_threshold`：valid f0 插值中位数 → `up_key = clamp(round(12*log2(threshold/median)), ±12)` → 乘 `2^((pitch+up_key)/12)`；开启时用此乘法替代普通 `2^(pitch/12)`。
    - `clean_audio` / `clean_strength`：`denoise::spectral_gate(x, sr, strength)`：STFT 1024/hop 256/hann、逐 bin 噪声底（帧幅度中位数）门限，衰减量 = strength。
-   - `post_process` + `post_*`：`post_fx` 模块按 Applio 顺序施加 reverb → limiter → gain → compressor → delay（各效果独立开关 `post_reverb` 等）。
+   - `post_process` + `post_*`：`post_fx` 模块按 Applio 顺序施加 reverb → limiter → gain → compressor → delay，末尾追加可选低通 `post_lowpass`/`post_lowpass_hz`（二阶 Butterworth 双二阶节，`Q = 1/√2`，12 dB/oct，系数按 `sample_rate` 与截止频率现算，Direct Form II 转置；各效果独立开关 `post_reverb` 等）。
    - `resample_sr`：>0 且 ≥16000 时，在 `change_rms` 之后、`peak_normalize` 之前重采样输出并改变输出采样率；否则沿用 `sample_rate`。
    - `export_format`：WAV（现有 f32 WAV）/ FLAC（flacenc）/ MP3（sori-mp3-enc）；输出样本转 i16 交给编码器。
    - `sid`：写入 generator 的 `ds` 输入（单人模型接受无影响）。
@@ -226,18 +226,18 @@ WAV (tgt_sr)
 | `irvc-pipeline/src/audio.rs` | `highpass_16k` + 硬编码 SOS/zi/odd 延拓常量 |
 | `irvc-pipeline/src/config/mod.rs` | `Params` 全字段（含 `PostFx` 子参数结构）、TOML 解析、校验；`config/json.rs` 删除；`config/toml.rs` 的 `parse_flat`（配置，严格：拒 `[table]`/重复键/非有限浮点）与 `parse_top_level`（`model.toml`） |
 | `irvc-pipeline/src/denoise.rs`（新） | `spectral_gate(&[f32], sr, strength) -> Vec<f32>`，使用 `mel::Fft` 的逆变换 |
-| `irvc-pipeline/src/post_fx.rs`（新） | `apply(&mut [f32], sr, &PostFx)`；`reverb`/`limiter`/`compressor`/`gain`/`delay` 五个函数 |
+| `irvc-pipeline/src/post_fx.rs`（新） | `apply(&mut [f32], sr, &PostFx)`；`reverb`/`limiter`/`compressor`/`gain`/`delay`/`lowpass` 六个函数；`post_lp.rs` 放低通双二阶节（`Lowpass` 参数与 `LpState` 流式状态，离线与实时共用） |
 | `irvc-pipeline/src/export.rs`（新） | `encode(format, sr, samples) -> Result<Vec<u8>>`（WAV/FLAC/MP3） |
 | `irvc-pipeline/src/f0.rs` | `autotune_f0`（`crate::autotune` 的 54 音表）、`proposed_pitch_up_key` |
 | `irvc-pipeline/src/pipeline/{convert,stages}.rs` | 高通接入、autotune/proposed、denoise、post_fx、resample_sr、sid |
 | `irvc-cli/src/convert.rs` | `--config`；用 `export::encode` 写输出；`bench/args.rs` `--config` |
 | `scripts/export_{wav,stage}_golden.py` | 读 TOML、加高通、重导夹具 |
 
-TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_strength=1.0`、`proposed_pitch=false`、`proposed_pitch_threshold=155.0`、`clean_audio=false`、`clean_strength=0.5`、`post_process=false`、`post_reverb=false`（room_size 0.5/damping 0.5/wet_level 0.33/dry_level 0.4/width 1.0）、`post_limiter=false`（threshold_db -6.0/release_ms 0.05）、`post_gain=false`（gain_db 0.0）、`post_compressor=false`（threshold_db 0.0/ratio 1.0/attack_ms 1.0/release_ms 100.0）、`post_delay=false`（delay_seconds 0.5/feedback 0.0/mix 0.5）、`resample_sr=0`、`export_format="WAV"`、`sid=0`。
+TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_strength=1.0`、`proposed_pitch=false`、`proposed_pitch_threshold=155.0`、`clean_audio=false`、`clean_strength=0.5`、`post_process=false`、`post_reverb=false`（room_size 0.5/damping 0.5/wet_level 0.33/dry_level 0.4/width 1.0）、`post_limiter=false`（threshold_db -6.0/release_ms 0.05）、`post_gain=false`（gain_db 0.0）、`post_compressor=false`（threshold_db 0.0/ratio 1.0/attack_ms 1.0/release_ms 100.0）、`post_delay=false`（delay_seconds 0.5/feedback 0.0/mix 0.5）、`post_lowpass=false`（cutoff_hz 8000.0，>0 且 < `sample_rate/2`）、`resample_sr=0`、`export_format="WAV"`、`sid=0`。
 
 ### 批次
 
-1. 红测试（不依赖模型）：highpass 与夹具 parity、TOML 解析/非法值/未知键、autotune/proposed_pitch 数值、spectral_gate、post_fx 各效果、resample_sr、export 编码、sid。
+1. 红测试（不依赖模型）：highpass 与夹具 parity、TOML 解析/非法值/未知键、autotune/proposed_pitch 数值、spectral_gate、post_fx 各效果（含低通通带/阻带）、resample_sr、export 编码、sid。
 2. 实现 DC 阻断 + 重导夹具与脚本 + 适配 golden 阈值。
 3. 实现 TOML 配置 + CLI/bench `--config` + 删除 JSON 读取。
 4. 实现新参数并接入 convert 链。
@@ -269,8 +269,8 @@ TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_stre
 4. **延迟**：输出块起点样本序号 `a = next_win_start + C`，查 `arrival` 中覆盖 `a` 的块时间戳 `t_a`；`latency_ms = now − t_a`。汇入 `Stats`（`realtime/stats.rs`，排序取 P95）；门禁为 `latency_budget_ms() = 0.9 × window_ms`。
 5. **堆积门禁**：每次处理前算 `backlog_ms`，若 `> rt_backlog_limit_ms` 直接 `panic!("realtime backlog ...")`。`Stats` 记录 `hops`、`latencies_ms`、`max_backlog_ms`、`hop_wall_ms`。
 6. **会话状态**（`realtime/state.rs`）：`Session { rng: NumpyRng, fx: StreamFx, gain: GainEma, hop: HopCtrl, hop_index, front: FrontRows, front_builds }`。`window_hop` 用会话 `rng.randn_f32(192*t_len)` 连续抽样（不再每个 hop 新建 RNG）；`serve` 预热使用独立临时 `Session`，不推进正式会话 RNG/前端状态。
-7. **流式后处理**（`realtime/stream_fx.rs`）：每子效果独立状态：`ReverbState`（8 comb/4 allpass 缓冲区+写指针+store）、`DelayState`（延迟线+写指针+反馈）、`LimiterState`/`CompressorState`（包络 `env`）、`gain` 无状态；`StreamFx::process(chunk, sr)` 按 `reverb→limiter→gain→compressor→delay` 顺序；分块处理等价整段 `post_fx::apply`。
-8. **VAD**（`realtime/vad.rs`）：按输入 50 ms 块算能量（RMS）与零交叉率；噪声底 = 最近 10 s 非静音块（RMS > 1e-5）的最小 RMS（不含当前块），门限为噪声底的倍数：`ratio ≥ high` → 块语音；`ratio ≤ low` → 块静音；中间保持（块级滞回）；零交叉率 > 0.5 恒判非语音。门控状态：最近 1.2 s 内语音块占比 ≥ 0.25 开门、< 0.10 关门，窗口未满按 `vote_blocks` 固定分母计。静音时跳推理、直接输出零块（仍推窗/推进）。`rt_vad=true` 默认开。
+7. **流式后处理**（`realtime/stream_fx.rs`）：每子效果独立状态：`ReverbState`（8 comb/4 allpass 缓冲区+写指针+store）、`DelayState`（延迟线+写指针+反馈）、`LimiterState`/`CompressorState`（包络 `env`）、`LpState`（双二阶节两个状态量）、`gain` 无状态；`StreamFx::process(chunk, sr)` 按 `reverb→limiter→gain→compressor→delay→lowpass` 顺序；分块处理等价整段 `post_fx::apply`。
+8. **VAD**（`realtime/vad.rs`）：按输入 50 ms 块算能量（RMS）与零交叉率；噪声底 = 最近 10 s 非静音块（RMS > 1e-5）的最小 RMS（不含当前块），门限为噪声底的倍数：`ratio ≥ high` → 块语音；`ratio ≤ low` → 块静音；中间保持（块级滞回）；零交叉率 > 0.5 恒判非语音。门控状态：连续 2 个语音块开门、连续 4 个非语音块关门；引擎按输入块记录判决（`realtime/gate.rs` 的 `GateHist`，带绝对样本区间），每跳的语音判定取该跳覆盖区间内是否有语音块（不受更晚 lookahead 块影响）；非语音跳跳过推理、直接输出零块（仍推窗/推进）。`rt_vad=true` 默认开。
 9. **动态步长**（`rt_min_hop_ms`/`rt_max_hop_ms` 均 >0 时启用）：`HopCtrl` 维护 EMA 的每跳墙钟 `t_hop`；每 `hop` 后：`t_hop > 0.8*H` → `H` 向 `max` 步进；`t_hop < 0.4*H` 且 `H > min` → `H` 向 `min` 步进；否则保持。默认固定 `rt_hop_ms`。
 10. **TCP 服务**（`realtime/net.rs`）：`serve(listener, engine, opts, timing) -> Result<Stats>`；读帧校验 seq 连续、流 id 一致、采样率=模型采样率（不等显式报错）；调 `engine.push_block`；把输出按 `rt_block_ms` 块长发帧（回推 seq 从 0 递增，流 id 回显）；`--duration-ms` 计时/对端关闭/零长帧结束；结束后发完剩余块。
 11. **mock 对端**（`realtime/mock.rs`）：`run_client(addr, duration, sr, block_ms, ...)` 生成合成语音（扫频正弦/调制），按实时速度推送、并发读回，记录往返；用于测试与压测。

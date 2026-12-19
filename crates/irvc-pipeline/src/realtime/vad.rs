@@ -6,10 +6,13 @@
 //! when its RMS reaches `high` times the floor and its zero-crossing rate is
 //! speech-like; it is silence when the RMS falls to `low` times the floor or
 //! the zero-crossing rate is bad, so block-level hysteresis holds in between.
-//! The gate state `voiced` opens when at least `VOTE_ON` of the blocks in the
-//! last `VOTE_SECONDS` were speech-like and closes below `VOTE_OFF`, which
-//! keeps short clicks from opening the gate. Measured input gain cancels out
-//! (speech at 0.01×..1× of normal level gives the same decisions).
+//! The gate state `voiced` uses run-length hysteresis:
+//! it opens after `OPEN_RUN` consecutive speech-like blocks and closes after
+//! `CLOSE_RUN` consecutive non-speech blocks, which keeps isolated clicks
+//! from opening the gate while short words still open it within two blocks
+//! and amplitude-modulation dips of a syllable do not close it. Measured
+//! input gain cancels out (speech at 0.01×..1× of normal level gives the same
+//! decisions).
 
 use std::collections::VecDeque;
 
@@ -17,12 +20,10 @@ use std::collections::VecDeque;
 const MAX_ZCR: f32 = 0.5;
 /// History used to track the noise floor.
 const FLOOR_SECONDS: f32 = 10.0;
-/// Window over which speech-like blocks are counted for the gate state.
-const VOTE_SECONDS: f32 = 1.2;
-/// Speech-like fraction that opens the gate.
-const VOTE_ON: f32 = 0.25;
-/// Speech-like fraction below which the gate closes.
-const VOTE_OFF: f32 = 0.10;
+/// Consecutive speech-like blocks required to open the gate.
+const OPEN_RUN: usize = 2;
+/// Consecutive non-speech blocks required to close the gate.
+const CLOSE_RUN: usize = 4;
 /// Lower bound of the tracked noise floor; blocks at or below it are treated
 /// as digital silence and stay silent.
 const ABS_MIN_FLOOR: f32 = 1e-5;
@@ -32,9 +33,9 @@ pub struct Vad {
     low: f32,
     high: f32,
     floor_blocks: usize,
-    vote_blocks: usize,
     rms_hist: VecDeque<f32>,
-    flags: VecDeque<bool>,
+    voiced_run: usize,
+    unvoiced_run: usize,
     block_voiced: bool,
     voiced: bool,
 }
@@ -45,14 +46,13 @@ impl Vad {
     pub fn new(low: f32, high: f32, block_ms: u32) -> Self {
         let block_ms = block_ms.max(1) as f32;
         let floor_blocks = ((FLOOR_SECONDS * 1000.0 / block_ms).round() as usize).max(1);
-        let vote_blocks = ((VOTE_SECONDS * 1000.0 / block_ms).round() as usize).max(1);
         Self {
             low,
             high,
             floor_blocks,
-            vote_blocks,
             rms_hist: VecDeque::with_capacity(floor_blocks),
-            flags: VecDeque::with_capacity(vote_blocks),
+            voiced_run: 0,
+            unvoiced_run: 0,
             block_voiced: false,
             voiced: false,
         }
@@ -99,16 +99,18 @@ impl Vad {
                 self.rms_hist.pop_front();
             }
         }
-        self.flags.push_back(self.block_voiced);
-        while self.flags.len() > self.vote_blocks {
-            self.flags.pop_front();
-        }
-        let on = self.flags.iter().filter(|&&v| v).count();
-        let frac = on as f32 / self.vote_blocks as f32;
-        if frac >= VOTE_ON {
-            self.voiced = true;
-        } else if frac < VOTE_OFF {
-            self.voiced = false;
+        if self.block_voiced {
+            self.voiced_run += 1;
+            self.unvoiced_run = 0;
+            if self.voiced_run >= OPEN_RUN {
+                self.voiced = true;
+            }
+        } else {
+            self.unvoiced_run += 1;
+            self.voiced_run = 0;
+            if self.unvoiced_run >= CLOSE_RUN {
+                self.voiced = false;
+            }
         }
         self.voiced
     }

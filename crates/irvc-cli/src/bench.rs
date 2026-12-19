@@ -6,6 +6,7 @@ mod count_host;
 mod feeds;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use irvc_backend::Backend;
@@ -52,11 +53,14 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
     let opts = parse_options(args)?;
     let cpu = CpuBackend;
     let vk = open_backend(&opts.backend)?;
+    let config_params = Params::from_file(&opts.config)?;
+    let model_dir = bench_model_dir(&opts, &config_params);
     let (cv_b, f0_b, gen_b) = stage_backends(&opts.backend, &cpu, vk.as_ref());
     let cv =
         irvc_pipeline::pipeline::cached_graph(&opts.share_dir.join("vec-768-layer-12.onnx"), 42)?;
     let rmvpe = irvc_pipeline::pipeline::cached_graph(&opts.share_dir.join("rmvpe.onnx"), 42)?;
-    let generator = irvc_pipeline::pipeline::cached_graph(&opts.model_dir.join("linxi.onnx"), 42)?;
+    let gen_path = irvc_pipeline::pipeline::generator_path(&model_dir, &config_params)?;
+    let generator = irvc_pipeline::pipeline::cached_graph(&gen_path, 42)?;
     let cv_ms = bench_stage(
         "contentvec",
         &cv,
@@ -81,6 +85,14 @@ pub fn run_bench(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn bench_model_dir(opts: &Options, params: &Params) -> PathBuf {
+    if opts.model_dir_set || params.model_dir.is_empty() {
+        opts.model_dir.clone()
+    } else {
+        PathBuf::from(&params.model_dir)
+    }
+}
+
 /// Cross-hop pipeline hop wall clock on synthetic audio windows.
 fn bench_pipeline(
     opts: &Options,
@@ -89,8 +101,9 @@ fn bench_pipeline(
     gen_b: &dyn Backend,
 ) -> Result<f64> {
     let params = Params::from_file(&opts.config)?;
+    let model_dir = bench_model_dir(opts, &params);
     let fixtures = irvc_pipeline::fixtures_for(&opts.config);
-    let pipe = OfflinePipeline::load(&opts.model_dir, &opts.share_dir, &fixtures, params)?;
+    let pipe = OfflinePipeline::load(&model_dir, &opts.share_dir, &fixtures, params)?;
     let backends = StageBackends {
         features: cv_b,
         f0: f0_b,

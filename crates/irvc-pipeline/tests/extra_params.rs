@@ -36,6 +36,7 @@ fn post_fx_effects_change_deterministically() {
         gain_db: Some(3.0),
         compressor: Some(Compressor::default()),
         delay: Some(Delay::default()),
+        ..PostFx::default()
     };
     let x = tone(8192);
     let (mut a, mut b) = (x.clone(), x.clone());
