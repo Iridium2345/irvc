@@ -1,11 +1,14 @@
 # Iridium RVC v2 offline inference configuration.
-pitch = 0
+pitch = 9
 f0_method = "rmvpe"
 sample_rate = 40000
-index_rate = 0.75
-protect = 0.33
+index_rate = 0.85
+protect = 0.15
 rms_mix_rate = 0.25
 filter_radius = 3
+f0_repair = false
+formant_smooth = 0.0
+refine_passes = 0
 rnd_seed = 42
 highpass = true
 f0_autotune = false

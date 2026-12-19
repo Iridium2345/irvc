@@ -6,6 +6,8 @@ pub mod config;
 pub mod denoise;
 pub mod export;
 pub mod f0;
+pub mod f0_repair;
+pub mod formant;
 pub mod index;
 pub mod mel;
 pub mod metrics;

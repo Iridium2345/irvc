@@ -90,6 +90,9 @@ impl OfflinePipeline {
         if self.params.filter_radius >= 3 {
             pitchf = f0::median_filter(&pitchf, self.params.filter_radius);
         }
+        if self.params.f0_repair {
+            pitchf = crate::f0_repair::repair(&pitchf);
+        }
         if self.params.f0_autotune {
             pitchf = f0::autotune_f0(&pitchf, self.params.f0_autotune_strength);
         } else {

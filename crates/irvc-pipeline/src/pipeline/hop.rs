@@ -53,6 +53,7 @@ impl<'a> HopPipeline<'a> {
         input_sr: u32,
         windows: &[Vec<f32>],
     ) -> Result<HopResult> {
+        super::refine::reject_realtime_refine(&self.pipe.params)?;
         if windows.is_empty() {
             return Ok(HopResult {
                 audio: Vec::new(),
@@ -126,6 +127,7 @@ impl<'a> HopPipeline<'a> {
         }
         align_lengths(t_len, dim, &mut pitch, &mut pitchf)?;
         pipe.apply_index(&mut feats, t_len)?;
+        crate::formant::smooth_rows(&mut feats, t_len, dim, pipe.params.formant_smooth);
         pipe.protect_rows(&mut feats, t_len, &pitchf)?;
         let rnd = pipe.draw_rnd(t_len)?;
         Ok(FrontOut {

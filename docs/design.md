@@ -310,6 +310,56 @@ TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_stre
 
 - 离线 `convert` 路径、`bench` 输出格式、`post_fx::apply` 整段实现（仅新增流式版本）、golden 阈值。
 
+## 默认参数与四个质量方向（2026-12-19，formant smoothing / F0 修复 / refinement passes）
+
+### 流程
+
+1. **默认参数**：`Params::default()` 与仓根 `irvc-v2.toml` 同步改为 `pitch=9`、`index_rate=0.85`、`protect=0.15`（其余默认不变）。新键 `f0_repair=false`、`formant_smooth=0.0`、`refine_passes=0`。
+2. **`formant_smooth`**（`crates/irvc-pipeline/src/formant.rs`）：`smooth_rows(feats, t_len, 768, strength)` 对特征行做时间轴 EMA：`y[0]=x[0]`，`y[t]=(1-s)·x[t]+s·y[t-1]`；s=0 时直接返回（逐位不变）。调用点：`convert.rs`（索引混合后、protect 前）、`window.rs` 的 `window_hop`、`hop.rs` 的 `front_hop`（同位置）。实时在窗口行内平滑（不跨窗携带 EMA 状态）。
+3. **`f0_repair`**（`crates/irvc-pipeline/src/f0_repair.rs`）：`repair(&[f32]) -> Vec<f32>`；对每个 voiced 帧（>0）取 ±2 帧窗口内含自身的全部 voiced 帧（至少 3 个）的中位数 m，若 `f>1.5·m` 或 `f·1.5<m` 则替换为 m；未定音帧与不足 3 个 voiced 帧的窗口保持原值。调用点：`stages.rs::run_f0` 中值滤波（`filter_radius`）之后、半音偏移/autotune 之前（离线/实时共用该函数）。
+4. **`refine_passes`**（`convert.rs`）：`convert` 拆为 `convert_core`（重采样→front→align→index→formant→protect→generator→trim，返回裁剪后音频与该 pass 的 stage ms）+ 末尾 `finish_audio`（`rms_mix_rate`→可选 `clean_audio`→`post_process`→`resample_sr`→`peak_normalize`）。`convert` 先跑 `convert_core`，随后对 `0..refine_passes` 用克隆管线（`pitch=0`、`proposed_pitch=false`、`refine_passes=0`，其余参数相同）把上次裁剪输出再喂入 `convert_core`；stage 耗时按阶段名累加，`total_ms` 覆盖全部 pass。实时路径（`window_hop`、`HopPipeline::run`）在 `refine_passes>0` 时返回 `Error::Params`。
+5. **配置**：`config/keys.rs` 新增 `f0_repair`/`formant_smooth`/`refine_passes` 解析；`config/validate.rs` 的 FX 校验拆到 `config/validate_fx.rs`（腾出 250 行额度）；`validate_extra` 增 `formant_smooth ∈ [0,1]`、`refine_passes <= 5`。
+6. **golden 夹具重导**：`scripts/export_stage_golden.py`、`export_wav_golden.py` 读取 `irvc-v2.toml`；新默认下重导 `fixtures/golden/*`（`linxi_onnx_test.wav`、`out_pre_rms.npy`、`feats*.npy`、`pitch*.npy`）与 `linxi_onnx_test_nohp.wav`（highpass=false 同默认）。`stage_parity.rs`/`vulkan_parity.rs` 不再硬编码 protect/pitch/filter_radius，改为从配置读取。
+7. **实时音质门禁**：`realtime_quality.rs` 的 `params()` 在校准档（`pitch=0`、`index_rate=0.75`、`protect=0.33`、`filter_radius=3`、`highpass=true`）上测，阈值保持 `env_r≥0.90 / f0_r≥0.65 / med≤0.02 / voiced≥100`；窗参数仍取配置。默认档（9/0.85/0.15）实测另记入 spec/outline。
+
+### 模块与内部数据
+
+| 路径 | 内容 |
+|---|---|
+| `irvc-pipeline/src/formant.rs`（新） | `smooth_rows(&mut [f32], t_len, dim, strength)`；空/strength≤0 不变 |
+| `irvc-pipeline/src/f0_repair.rs`（新） | `repair(&[f32]) -> Vec<f32>`（±2 voiced 邻帧中位数跳变修复） |
+| `irvc-pipeline/src/pipeline/{convert,refine}.rs` | `convert` 循环 `refine_passes`、`convert_core`/`finish_audio` 拆分；`refine.rs` 的 `StageMs`、`refine_pipeline`（pitch=0/proposed_pitch=false）、`reject_realtime_refine` |
+| `irvc-pipeline/src/pipeline/{stages,window,hop}.rs` | `run_f0` 接 `f0_repair`；三处接 `formant_smooth`；`window_hop`/`HopPipeline::run` 拒绝 `refine_passes>0` |
+| `irvc-pipeline/src/config/{mod,keys,validate,validate_fx}.rs` | 新字段/默认值/键/校验；FX 校验拆分 |
+| `irvc-v2.toml` | `pitch=9`、`index_rate=0.85`、`protect=0.15`、`f0_repair=false`、`formant_smooth=0.0`、`refine_passes=0` |
+| `tests/config_toml.rs` | 默认值断言更新 + 新键解析/越界测试 |
+| `tests/quality_params.rs`（新） | `smooth_rows`、`repair`、`refine_passes` 配置校验与非模型端到端（ignored） |
+| `tests/stage_parity.rs` `tests/vulkan_parity.rs` | 从配置读 protect/pitch/filter_radius |
+| `tests/realtime_quality.rs` | 门禁校准参数档 |
+
+### 批次
+
+1. 红测试：`config_toml.rs` 默认值/新键校验、`quality_params.rs`（`smooth_rows` EMA、`f0_repair` 合成跳变、`refine_passes` 校验与实时拒绝）。
+2. 实现：config 字段/键/校验拆分、`formant.rs`、`f0_repair.rs`、`convert.rs` 循环与 `derived_refine`、`stages/window/hop` 接线。
+3. 重导 golden 夹具 + 更新 `stage_parity`/`vulkan_parity`/`realtime_quality`。
+4. 门禁：fmt/clippy/全量测试/scale_limits/ignored golden/离线三后端 B1；试听文件与数值记录。
+
+### 条款与红测试落点
+
+| 规格条款 | 测试 |
+|---|---|
+| 默认 `pitch=9/index_rate=0.85/protect=0.15/f0_repair=false/formant_smooth=0/refine_passes=0` | `config_toml.rs::defaults_match_spec` |
+| `formant_smooth` EMA 与 s=0 不变 | `quality_params.rs::formant_smooth_ema_matches_formula` |
+| `f0_repair` 修跳变、保留颤音/未定音 | `quality_params.rs::f0_repair_fixes_octave_spike` 等 |
+| `refine_passes` 0..=5 校验、实时拒绝 | `config_toml.rs::out_of_range_values_are_params_errors`；`quality_params.rs::refine_rejected_in_realtime` |
+| 离线 refinement 端到端（ignored） | `quality_params.rs::offline_refine_passes_change_output` |
+| golden B1 重导后通过 | `offline_chain.rs` / `vulkan_parity.rs`（ignored） |
+| 实时音质校准档阈值 | `realtime_quality.rs`（ignored） |
+
+### 不改动的实现
+
+- 离线管线前后端数值语义（新参数默认关，除默认 pitch/index_rate/protect 外无行为变化）；`f0_method` 仍只支持 rmvpe（不接 Crepe 模型）；实时引擎核心调度不变；golden 阈值 B1 不变。
+
 ## 不改动的实现
 
 无（全新工作区，不迁移旧代码）。

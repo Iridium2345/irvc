@@ -9,6 +9,7 @@ use common::{generator_feeds, golden, protect_feats};
 use irvc_core::{Result, Tensor};
 use irvc_cpu::CpuBackend;
 use irvc_graph::Graph;
+use irvc_pipeline::config::Params;
 use irvc_pipeline::metrics::{max_abs_diff, pearson_r, snr_db};
 use irvc_pipeline::{fixtures_dir, model_dir, require, share_dir};
 
@@ -74,10 +75,11 @@ fn stage_generator_parity() -> Result<()> {
     let pitchf = golden("pitchf.npy").expect("pitchf.npy");
     let rnd = golden("rnd.npy").expect("rnd.npy");
     let ref_out = golden("out_pre_rms.npy").expect("out_pre_rms.npy");
+    let p = Params::from_file(&irvc_pipeline::config_path())?;
     let t_len = feats.shape[0];
     let feats_v = feats.as_f32()?;
     let pitchf_v = pitchf.as_f32()?;
-    let protected = protect_feats(feats_v, pitchf_v, 0.33f32);
+    let protected = protect_feats(feats_v, pitchf_v, p.protect);
     let g = Graph::from_file(&model, 42)?;
     let feeds = generator_feeds(t_len, protected, &pitch, pitchf_v, &rnd)?;
     let t = std::time::Instant::now();
@@ -130,7 +132,12 @@ fn stage_resample_parity() -> Result<()> {
     Ok(())
 }
 
-fn rmvpe_pitch(model: &Path, basis: &[f32], wav40p: &Tensor) -> Result<(Vec<f32>, Vec<i64>)> {
+fn rmvpe_pitch(
+    model: &Path,
+    basis: &[f32],
+    wav40p: &Tensor,
+    p: &Params,
+) -> Result<(Vec<f32>, Vec<i64>)> {
     let t = std::time::Instant::now();
     let wav16 = irvc_pipeline::resample::resample(wav40p.as_f32()?, 40000, 16000)?;
     let wav16 = irvc_pipeline::audio::highpass_16k(&wav16).expect("highpass");
@@ -154,8 +161,16 @@ fn rmvpe_pitch(model: &Path, basis: &[f32], wav40p: &Tensor) -> Result<(Vec<f32>
         t.elapsed().as_secs_f64() * 1000.0
     );
     let pitch_len = wav40p.numel() / 400;
-    let pitchf = irvc_pipeline::f0::interp_uniform(&f0, pitch_len);
-    let pitchf = irvc_pipeline::f0::median_filter3(&pitchf);
+    let mut pitchf = irvc_pipeline::f0::interp_uniform(&f0, pitch_len);
+    if p.filter_radius >= 3 {
+        pitchf = irvc_pipeline::f0::median_filter(&pitchf, p.filter_radius);
+    }
+    let mult = 2.0f64.powf(p.pitch as f64 / 12.0) as f32;
+    if mult != 1.0 {
+        for v in pitchf.iter_mut() {
+            *v *= mult;
+        }
+    }
     let pitch = irvc_pipeline::f0::quantize_pitch(&pitchf, 0);
     Ok((pitchf, pitch))
 }
@@ -208,6 +223,7 @@ fn stage_rmvpe_parity() -> Result<()> {
     let wav40p = golden("wav_40k_padded.npy").expect("wav_40k_padded.npy");
     let ref_pitchf = golden("pitchf.npy").expect("pitchf.npy");
     let ref_pitch = golden("pitch.npy").expect("pitch.npy");
-    let (pitchf, pitch) = rmvpe_pitch(&model, &basis, &wav40p)?;
+    let p = Params::from_file(&irvc_pipeline::config_path())?;
+    let (pitchf, pitch) = rmvpe_pitch(&model, &basis, &wav40p, &p)?;
     verify_rmvpe(&pitchf, &pitch, &ref_pitchf, &ref_pitch)
 }

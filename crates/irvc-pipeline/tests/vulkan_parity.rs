@@ -34,9 +34,10 @@ fn vulkan_generator_parity() -> Result<()> {
     let rnd = golden("rnd.npy").expect("rnd.npy");
     let ref_out = golden("out_pre_rms.npy").expect("out_pre_rms.npy");
     let t_len = feats.shape[0];
+    let p = Params::from_file(&irvc_pipeline::config_path())?;
     let feats_v = feats.as_f32()?;
     let pitchf_v = pitchf.as_f32()?;
-    let protected = protect_feats(feats_v, pitchf_v, 33.0 / 100.0);
+    let protected = protect_feats(feats_v, pitchf_v, p.protect);
     let g = Graph::from_file(&model, 42)?;
     let feeds = generator_feeds(t_len, protected, &pitch, pitchf_v, &rnd)?;
     let t = std::time::Instant::now();

@@ -3,6 +3,7 @@
 mod keys;
 mod toml;
 mod validate;
+mod validate_fx;
 
 pub use toml::ModelMeta;
 
@@ -14,7 +15,8 @@ use crate::export::ExportFormat;
 use crate::post_fx::PostFx;
 
 use keys::{FxOn, default_fx, set_core, set_post};
-use validate::{validate_extra, validate_fx};
+use validate::validate_extra;
+use validate_fx::validate_fx;
 
 /// Offline conversion parameters (`irvc-v2.toml` schema).
 #[derive(Debug, Clone)]
@@ -26,6 +28,9 @@ pub struct Params {
     pub protect: f32,
     pub rms_mix_rate: f32,
     pub filter_radius: usize,
+    pub f0_repair: bool,
+    pub formant_smooth: f32,
+    pub refine_passes: u32,
     pub rnd_seed: u64,
     pub highpass: bool,
     pub f0_autotune: bool,
@@ -57,13 +62,16 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Self {
-            pitch: 0,
-            index_rate: 0.75,
+            pitch: 9,
+            index_rate: 0.85,
             f0_method: "rmvpe".to_string(),
             sample_rate: 40000,
-            protect: 0.33,
+            protect: 0.15,
             rms_mix_rate: 0.25,
             filter_radius: 3,
+            f0_repair: false,
+            formant_smooth: 0.0,
+            refine_passes: 0,
             rnd_seed: 42,
             highpass: true,
             f0_autotune: false,

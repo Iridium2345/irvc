@@ -142,6 +142,7 @@ impl OfflinePipeline {
         backends: &StageBackends<'_>,
         session: &mut Session,
     ) -> Result<Vec<f32>> {
+        super::refine::reject_realtime_refine(&self.params)?;
         let (mut feats, pitch, pitchf, window) = self.select_front(span, backends, session)?;
         let dim = self.meta.feature_dim;
         let t_len = feats.len() / dim;
@@ -149,6 +150,7 @@ impl OfflinePipeline {
             return Err(Error::shape("window produced zero frames"));
         }
         self.apply_index(&mut feats, t_len)?;
+        crate::formant::smooth_rows(&mut feats, t_len, dim, self.params.formant_smooth);
         self.protect_rows(&mut feats, t_len, &pitchf)?;
         let rnd = session.draw_rnd(t_len)?;
         let inputs = GeneratorInputs {

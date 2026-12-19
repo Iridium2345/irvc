@@ -5,6 +5,7 @@ mod convert;
 mod front_reuse;
 mod hop;
 mod load;
+mod refine;
 mod stages;
 mod window;
 

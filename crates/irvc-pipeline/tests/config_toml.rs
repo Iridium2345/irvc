@@ -7,11 +7,14 @@ use irvc_pipeline::export::ExportFormat;
 #[test]
 fn defaults_match_spec() {
     let p = Params::default();
-    assert_eq!(p.pitch, 0);
-    assert!((p.index_rate - 0.75).abs() < 1e-6);
+    assert_eq!(p.pitch, 9);
+    assert!((p.index_rate - 0.85).abs() < 1e-6);
     assert_eq!(p.f0_method, "rmvpe");
     assert_eq!(p.sample_rate, 40000);
-    assert!((p.protect - 0.33).abs() < 1e-6);
+    assert!((p.protect - 0.15).abs() < 1e-6);
+    assert!(!p.f0_repair);
+    assert!((p.formant_smooth - 0.0).abs() < 1e-6);
+    assert_eq!(p.refine_passes, 0);
     assert!((p.rms_mix_rate - 0.25).abs() < 1e-6);
     assert_eq!(p.filter_radius, 3);
     assert_eq!(p.rnd_seed, 42);
@@ -57,7 +60,7 @@ sid = 1\n";
     assert_eq!(p.sid, 1);
     // untouched keys keep defaults
     assert_eq!(p.filter_radius, 3);
-    assert!((p.index_rate - 0.75).abs() < 1e-6);
+    assert!((p.index_rate - 0.85).abs() < 1e-6);
     p.validate_config().expect("parsed config is valid");
 }
 
@@ -126,6 +129,9 @@ fn out_of_range_values_are_params_errors() {
         "f0_autotune_strength = 1.5\n",
         "proposed_pitch_threshold = 0.0\n",
         "clean_strength = -0.5\n",
+        "formant_smooth = 1.5\n",
+        "formant_smooth = -0.1\n",
+        "refine_passes = 6\n",
         "resample_sr = 8000\n",
         "post_process = true\npost_reverb = true\npost_reverb_room_size = 2.0\n",
         "post_process = true\npost_delay = true\npost_delay_mix = -1.0\n",

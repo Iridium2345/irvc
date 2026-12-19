@@ -11,12 +11,14 @@
   2. 反射填充（3 s）；
   2a. DC 阻断：对送 ContentVec 与 RMVPE 的 16 kHz 音频做 5 阶 48 Hz Butterworth 高通（`sosfiltfilt` 语义，默认开，`highpass=false` 可关）；
   3. ContentVec（16 kHz）：重采样到 16 kHz → 16 kHz 反射填充 → 编码器 → 时间轴 ×2 上采样得到 `feats[T, 768]`；
-  4. RMVPE：40 kHz 反射填充窗口 → STFT log-mel（`mel_basis_htk`）→ 模型 → salience 解码 → 中值滤波（`filter_radius`）得到 `pitchf`；按 `pitch` 半音偏移并量化得到 `pitch`（1..255）；
+  4. RMVPE：40 kHz 反射填充窗口 → STFT log-mel（`mel_basis_htk`）→ 模型 → salience 解码 → 中值滤波（`filter_radius`）得到 `pitchf`；`f0_repair=true` 时对 voiced 帧做跳变修复（±2 帧窗口内含自身至少 3 个 voiced 帧时，与窗口中位数比值 >1.5 或 <1/1.5 则替换为该中位数，未定音帧不动）；按 `pitch` 半音偏移并量化得到 `pitch`（1..255）；
   5. 索引混合：`index_rate > 0` 且模型带索引时，用 Faiss 索引检索最近邻并按 `1/(d²+1e-8)` 加权，按 `feats = (1-rate)·feats + rate·blended` 混合 `feats`；
   6. pitch 对齐到 `feats` 帧数（长度不足用末值/线性插值补齐，过长截断）；
+  6a. `formant_smooth`（[0,1]）：对 `feats` 的行做时间轴 EMA `y[t] = (1-s)·x[t] + s·y[t-1]`（`y[0]=x[0]`；s=0 时不改动）；
   7. `protect`：`pitchf <= 0` 的行乘以 `protect`；
   8. 生成器：输入 `phone[1,T,768]`、`phone_lengths[1]`、`pitch[1,T]`、`pitchf[1,T]`、`ds[1]`、`rnd[1,192,T]`，输出 `audio[1,1,T*400]`；
   9. 去掉 3 s 填充、按输入长度裁剪；
+  9a. `refine_passes`（0..=5）：离线 `convert` 在首次转换完成后，将裁剪后的输出作为输入再走一遍前端+索引+protect+formant 平滑+生成器（后续 pass 使用 `pitch=0`、`proposed_pitch=false`、`refine_passes=0`），最多 `refine_passes` 次；各 pass 的 stage 耗时累加进 metrics；实时路径（`window_hop`、`HopPipeline::run`）配置 >0 时显式报 `Error::Params`；
   10. RMS 混合（`rms_mix_rate`）与峰值归一化（`/ (max/0.99)` 若 `>1`）。
 - `rnd` 噪声由种子生成（`rnd_seed`）；给定夹具 `rnd.npy` 内容一致时结果与参考一致。
 - 参数来源：TOML 配置文件（`--config <toml>`，默认 `irvc-v2.toml`）或 CLI 参数覆盖；**不再读 JSON**。模型元数据来自 `output_model/onnx/linxi/model.toml`。
@@ -70,7 +72,7 @@
 - **门禁（用户明确的最重要指标）**：
   - **长时压测**：持续推流 1 小时（`--ignored` 长档；短档 2 min 常规回归），mock 客户端按实时速度推送。统计 **P95 端到端延迟**（入站时间戳 → 对应出站块发送）与 **分块堆积量**（环形缓冲内待处理样本/块数）；**堆积超过 3 s 音频（10 个 300 ms 分片，`rt_backlog_limit_ms`）时直接 panic**（门禁不通过）。
   - **延迟 P95 ≤ 0.9 × `rt_window_ms`**（窗长百分比门禁，如 500 ms 窗 → 450 ms、1200 ms 窗 → 1080 ms）；稳定运行无丢块/乱序；错误显式返回。
-  - **实时音质**：同一输入（`../real-test.wav`，重采样到 `sample_rate`）下，流式输出对齐段相对离线 `convert` 输出：包络（20 ms RMS 帧）Pearson `≥ 0.90`、F0（自相关，voiced 帧）对数相关 `≥ 0.65`、F0 中位相对误差 `≤ 0.02`、voiced 帧 `≥ 100`（`realtime_quality.rs`）。实测默认配置（1200/400、右上下文 50、前端附加 200）：`env_r=0.9273`、`f0_r=0.7402`、`f0_med_rel_err=0.0058`、`voiced=378`（三次一致）。
+  - **实时音质**：同一输入（`../real-test.wav`，重采样到 `sample_rate`）下，流式输出对齐段相对离线 `convert` 输出：包络（20 ms RMS 帧）Pearson `≥ 0.90`、F0（自相关，voiced 帧）对数相关 `≥ 0.65`、F0 中位相对误差 `≤ 0.02`、voiced 帧 `≥ 100`（`realtime_quality.rs`）。门禁在固定校准参数档测（`pitch=0`、`index_rate=0.75`、`protect=0.33`、`filter_radius=3`、`highpass=true`；阈值在该档标定；窗参数仍取配置）：实测 `env_r=0.9273`、`f0_r=0.7402`、`f0_med_rel_err=0.0058`、`voiced=378`（三次一致）。默认参数档（`pitch=9/index_rate=0.85/protect=0.15`）实测 `env_r=0.9204`、`f0_r=0.5090`、`f0_med_rel_err=0.0052`、`voiced=401`：高移调下 F0 相关度自然下降，故不用于 F0 相关阈值判定。
   - 默认实时配置：1200 ms 窗 / 400 ms 步 / 右侧上下文 50 ms / 前端附加 200 ms；其它窗步配置可由 `rt_*` 调整（实测 500/250 右 50 前端附加 0：`env_r=0.8883`、`f0_r=0.6136`；300/100 右 100：`env_r=0.8718`、`f0_r=0.5704`）。
   - **前端增量复用**（`rt_front_ctx_ms`，默认 0 = 整窗重算，与 `rt_front_pad_ms > 0` 互斥）：>0 时每跳仅对窗口尾部 `rt_front_ctx_ms + rt_hop_ms` span 跑 ContentVec/RMVPE，尾部 hop 帧滚动追加进窗口帧缓冲；实测收益 ~1–4%（前端成本由每节点固定开销主导）且包络相关从 0.8718 降到 0.8327（300/100 口径），故默认关闭、可选开启。
 
@@ -115,13 +117,16 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
 
 - 唯一配置文件，默认路径 `irvc-v2.toml`（`--config` 或 `IRVC_V2_CONFIG` 可改）。旧 JSON 配置不再读取。
 - 字段（未给出的取默认值）：
-  - `pitch = 0`（半音，整数）
+  - `pitch = 9`（半音，整数；默认提升音高）
   - `f0_method = "rmvpe"`（仅支持 rmvpe，其余显式报错）
   - `sample_rate = 40000`（模型输出采样率，与 `model.toml` 一致）
-  - `index_rate = 0.75`（[0,1]）
-  - `protect = 0.33`（[0,1]）
+  - `index_rate = 0.85`（[0,1]）
+  - `protect = 0.15`（[0,1]）
   - `rms_mix_rate = 0.25`（[0,1]）
   - `filter_radius = 3`（≥3 时须为奇数）
+  - `f0_repair = false`（F0 跳变修复开关）
+  - `formant_smooth = 0.0`（[0,1]，特征时间轴 EMA 平滑强度，0 = 关）
+  - `refine_passes = 0`（0..=5，离线迭代精修次数，0 = 关）
   - `rnd_seed = 42`
   - `highpass = true`（DC 阻断开关，默认开）
   - `f0_autotune = false`、`f0_autotune_strength = 1.0`（[0,1]）

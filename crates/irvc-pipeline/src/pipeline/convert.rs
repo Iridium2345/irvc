@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use irvc_core::{Error, Result};
 
+use super::refine::{StageMs, refine_pipeline};
 use super::stages::{GeneratorInputs, align_lengths, ms_since, trim_output};
 use super::{ConvertMetrics, ConvertResult, OfflinePipeline, PAD_SECONDS, StageBackends};
 use crate::post;
@@ -36,29 +37,19 @@ impl OfflinePipeline {
         let sr = self.meta.sample_rate;
         let wav_main = resample_input(input, input_sr, sr)?;
         let original_length = wav_main.len();
-        let pad_main = sr as usize * PAD_SECONDS;
-        let front = self.run_front(&wav_main, backends, sr)?;
-        let t_len = front.feats_raw.len() / self.meta.feature_dim;
-        let mut feats = front.feats_raw;
-        let mut pitch = front.pitch;
-        let mut pitchf = front.pitchf;
-        align_lengths(t_len, self.meta.feature_dim, &mut pitch, &mut pitchf)?;
-        let index_ms = self.apply_index(&mut feats, t_len)?;
-        self.protect_rows(&mut feats, t_len, &pitchf)?;
-        let (audio_padded, generator_ms) =
-            self.generator_stage(backends.generator, &feats, &pitch, &pitchf, t_len)?;
+        let mut ms = StageMs::default();
+        let mut audio = self.convert_core(backends, &wav_main, &mut ms)?;
+        if self.params.refine_passes > 0 {
+            let refine = refine_pipeline(self);
+            for _ in 0..self.params.refine_passes {
+                audio = refine.convert_core(backends, &audio, &mut ms)?;
+            }
+        }
         let t = Instant::now();
-        let (out, out_sr) =
-            self.finish_audio(&wav_main, sr, pad_main, original_length, &audio_padded)?;
+        let (out, out_sr) = self.finish_audio(&wav_main, sr, audio)?;
         let post_ms = ms_since(t);
         let total_ms = ms_since(t_all);
-        let stage_ms = vec![
-            ("contentvec".to_string(), front.features_ms),
-            ("rmvpe".to_string(), front.f0_ms),
-            ("index".to_string(), index_ms),
-            ("generator".to_string(), generator_ms),
-            ("post".to_string(), post_ms),
-        ];
+        let stage_ms = ms.into_vec(post_ms);
         Ok(build_result(
             out_sr,
             out,
@@ -66,6 +57,34 @@ impl OfflinePipeline {
             original_length,
             stage_ms,
         ))
+    }
+
+    /// Front, index, formant smoothing, protect and generator for one pass on
+    /// audio at the model sample rate; returns the trimmed output.
+    fn convert_core(
+        &self,
+        backends: &StageBackends<'_>,
+        wav_main: &[f32],
+        ms: &mut StageMs,
+    ) -> Result<Vec<f32>> {
+        let sr = self.meta.sample_rate;
+        let pad_main = sr as usize * PAD_SECONDS;
+        let original_length = wav_main.len();
+        let front = self.run_front(wav_main, backends, sr)?;
+        ms.add_front(front.features_ms, front.f0_ms);
+        let dim = self.meta.feature_dim;
+        let t_len = front.feats_raw.len() / dim;
+        let mut feats = front.feats_raw;
+        let mut pitch = front.pitch;
+        let mut pitchf = front.pitchf;
+        align_lengths(t_len, dim, &mut pitch, &mut pitchf)?;
+        ms.add_index(self.apply_index(&mut feats, t_len)?);
+        crate::formant::smooth_rows(&mut feats, t_len, dim, self.params.formant_smooth);
+        self.protect_rows(&mut feats, t_len, &pitchf)?;
+        let (audio_padded, generator_ms) =
+            self.generator_stage(backends.generator, &feats, &pitch, &pitchf, t_len)?;
+        ms.add_generator(generator_ms);
+        trim_output(&audio_padded, pad_main, original_length)
     }
 
     /// Draw the noise and run the generator stage; returns its output and ms.
@@ -90,18 +109,14 @@ impl OfflinePipeline {
         Ok((audio, ms_since(t)))
     }
 
-    /// Trim the padded generator output and apply the post chain: RMS mix,
-    /// optional denoise, optional effects, optional output resample, peak
-    /// normalisation.
+    /// Post chain on the trimmed conversion output: RMS mix, optional denoise,
+    /// optional effects, optional output resample, peak normalisation.
     fn finish_audio(
         &self,
         wav_main: &[f32],
         sr: u32,
-        pad_main: usize,
-        original_length: usize,
-        audio_padded: &[f32],
+        mut out: Vec<f32>,
     ) -> Result<(Vec<f32>, u32)> {
-        let mut out = trim_output(audio_padded, pad_main, original_length)?;
         post::change_rms(wav_main, &mut out, sr, self.params.rms_mix_rate);
         if self.params.clean_audio {
             out = crate::denoise::spectral_gate(&out, sr, self.params.clean_strength);
