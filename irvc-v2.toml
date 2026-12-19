@@ -1,6 +1,6 @@
 # Iridium RVC v2 offline inference configuration.
 # Model directory and weight/index overrides (empty = use --model-dir / env / default):
-model_dir = ""
+model_dir = "../output_model/onnx/rong"
 model_path = ""
 index_path = ""
 pitch = 9
