@@ -75,13 +75,14 @@ impl OfflinePipeline {
         ms.add_front(front.features_ms, front.f0_ms);
         let dim = self.meta.feature_dim;
         let t_len = front.feats_raw.len() / dim;
+        let raw_feats = front.feats_raw.clone();
         let mut feats = front.feats_raw;
         let mut pitch = front.pitch;
         let mut pitchf = front.pitchf;
         align_lengths(t_len, dim, &mut pitch, &mut pitchf)?;
         ms.add_index(self.apply_index(&mut feats, t_len)?);
         crate::formant::smooth_rows(&mut feats, t_len, dim, self.params.formant_smooth);
-        self.protect_rows(&mut feats, t_len, &pitchf)?;
+        self.protect_rows(&mut feats, &raw_feats, t_len, &pitchf)?;
         let (audio_padded, generator_ms) =
             self.generator_stage(backends.generator, &feats, &pitch, &pitchf, t_len)?;
         ms.add_generator(generator_ms);

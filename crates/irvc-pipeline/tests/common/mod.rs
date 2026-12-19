@@ -10,13 +10,19 @@ pub fn golden(name: &str) -> Option<Tensor> {
     require(&p).map(|p| npy::load_npy(&p).expect("load npy"))
 }
 
-pub fn protect_feats(feats: &[f32], pitchf: &[f32], protect: f32) -> Vec<f32> {
-    let t = pitchf.len();
+pub fn protect_feats(feats: &[f32], raw: &[f32], pitchf: &[f32], protect: f32) -> Vec<f32> {
     let mut out = feats.to_vec();
+    let t = pitchf.len();
+    if protect >= 0.5 {
+        return out;
+    }
+    let keep = 1.0 - protect;
     for i in 0..t {
-        let m = if pitchf[i] > 0.0 { 1.0 } else { protect };
+        if pitchf[i] > 0.0 {
+            continue;
+        }
         for d in 0..768 {
-            out[i * 768 + d] *= m;
+            out[i * 768 + d] = protect * out[i * 768 + d] + keep * raw[i * 768 + d];
         }
     }
     out

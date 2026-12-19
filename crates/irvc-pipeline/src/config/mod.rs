@@ -72,7 +72,7 @@ impl Default for Params {
     fn default() -> Self {
         Self {
             pitch: 9,
-            index_rate: 0.85,
+            index_rate: 0.5,
             f0_method: "rmvpe".to_string(),
             sample_rate: 40000,
             protect: 0.2,
@@ -102,7 +102,7 @@ impl Default for Params {
             rt_block_ms: 50,
             rt_min_hop_ms: 0,
             rt_max_hop_ms: 0,
-            rt_vad: false,
+            rt_vad: true,
             rt_vad_threshold_low: 0.01,
             rt_vad_threshold_high: 0.03,
             rt_backlog_limit_ms: 3000.0,

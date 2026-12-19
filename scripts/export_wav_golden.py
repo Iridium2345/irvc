@@ -138,6 +138,7 @@ def main() -> int:
 
         hubert = rvc.vec_model(wav16k_padded)
         hubert = np.repeat(hubert, 2, axis=2)
+        hubert_raw = hubert.copy()
         hubert_length = hubert.shape[2]
 
         if hubert_length != len(pitch):
@@ -166,7 +167,9 @@ def main() -> int:
         hubert = formant_smooth(hubert, params.get("formant_smooth", 0.0))
 
         protect = float(params.get("protect", 0.33))
-        hubert = rvc.apply_protection(hubert, pitchf, protect)
+        if protect < 0.5:
+            m = np.where(pitchf > 0, 1.0, protect).astype(np.float32)[None, None, :]
+            hubert = (hubert * m + hubert_raw * (1.0 - m)).astype(np.float32)
 
         pitch = pitch.reshape(1, hubert_length)
         pitchf_final = pitchf.reshape(1, hubert_length).astype(np.float32)

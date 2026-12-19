@@ -8,7 +8,7 @@ use irvc_pipeline::export::ExportFormat;
 fn defaults_match_spec() {
     let p = Params::default();
     assert_eq!(p.pitch, 9);
-    assert!((p.index_rate - 0.85).abs() < 1e-6);
+    assert!((p.index_rate - 0.5).abs() < 1e-6);
     assert_eq!(p.f0_method, "rmvpe");
     assert_eq!(p.sample_rate, 40000);
     assert!((p.protect - 0.2).abs() < 1e-6);
@@ -29,6 +29,7 @@ fn defaults_match_spec() {
     assert_eq!(p.resample_sr, 0);
     assert_eq!(p.export_format, ExportFormat::Wav);
     assert_eq!(p.sid, 0);
+    assert!(p.rt_vad, "VAD gating defaults on");
     p.validate_config().expect("defaults are valid");
 }
 
@@ -60,7 +61,7 @@ sid = 1\n";
     assert_eq!(p.sid, 1);
     // untouched keys keep defaults
     assert_eq!(p.filter_radius, 5);
-    assert!((p.index_rate - 0.85).abs() < 1e-6);
+    assert!((p.index_rate - 0.5).abs() < 1e-6);
     assert!((p.protect - 0.2).abs() < 1e-6);
     assert!(p.f0_repair);
     assert!((p.formant_smooth - 0.6).abs() < 1e-6);

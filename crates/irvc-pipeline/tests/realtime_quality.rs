@@ -182,6 +182,7 @@ fn params() -> Params {
     p.f0_autotune = false;
     p.proposed_pitch = false;
     p.clean_audio = false;
+    p.rt_vad = false;
     if let Some(w) = env_u32("IRVC_RT_WINDOW_MS") {
         p.rt_window_ms = w;
     }
@@ -218,10 +219,7 @@ fn realtime_stream_quality_matches_offline() -> Result<()> {
     let c = compare(&p)?;
     let (offline, streamed, ctx, wall) = (c.offline, c.streamed, c.ctx, c.wall);
     let n = streamed.len().min(offline.len().saturating_sub(ctx));
-    assert!(
-        n > p.sample_rate as usize,
-        "stream produced too few samples: {n}"
-    );
+    assert!(n > p.sample_rate as usize, "too few streamed samples: {n}");
     let off = &offline[ctx..ctx + n];
     let on = &streamed[..n];
     let env_frame = p.sample_rate as usize / 50;

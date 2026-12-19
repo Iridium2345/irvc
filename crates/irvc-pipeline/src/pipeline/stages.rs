@@ -137,28 +137,15 @@ impl OfflinePipeline {
     pub(super) fn protect_rows(
         &self,
         feats: &mut [f32],
+        raw: &[f32],
         t_len: usize,
         pitchf: &[f32],
     ) -> Result<()> {
-        if self.params.protect >= 0.5 {
-            return Ok(());
-        }
         let dim = self.meta.feature_dim;
-        if feats.len() != t_len * dim || pitchf.len() != t_len {
+        if feats.len() != t_len * dim || raw.len() != t_len * dim || pitchf.len() != t_len {
             return Err(Error::shape("protect: length mismatch"));
         }
-        for t in 0..t_len {
-            let m = if pitchf[t] > 0.0 {
-                1.0
-            } else {
-                self.params.protect
-            };
-            let row = &mut feats[t * dim..(t + 1) * dim];
-            for v in row.iter_mut() {
-                *v *= m;
-            }
-        }
-        Ok(())
+        crate::protect::blend_rows(feats, raw, pitchf, self.params.protect)
     }
 
     pub(super) fn draw_rnd(&self, t_len: usize) -> Result<Vec<f32>> {

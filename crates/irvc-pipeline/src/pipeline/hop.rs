@@ -127,9 +127,10 @@ impl<'a> HopPipeline<'a> {
             return Err(Error::shape("hop window produced zero frames"));
         }
         align_lengths(t_len, dim, &mut pitch, &mut pitchf)?;
+        let raw_feats = feats.clone();
         pipe.apply_index(&mut feats, t_len)?;
         crate::formant::smooth_rows(&mut feats, t_len, dim, pipe.params.formant_smooth);
-        pipe.protect_rows(&mut feats, t_len, &pitchf)?;
+        pipe.protect_rows(&mut feats, &raw_feats, t_len, &pitchf)?;
         let rnd = pipe.draw_rnd(t_len)?;
         Ok(FrontOut {
             feats,

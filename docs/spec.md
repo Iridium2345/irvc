@@ -15,7 +15,7 @@
   5. 索引混合：`index_rate > 0` 且模型带索引时，用 Faiss 索引检索最近邻并按 `1/(d²+1e-8)` 加权，按 `feats = (1-rate)·feats + rate·blended` 混合 `feats`；
   6. pitch 对齐到 `feats` 帧数（长度不足用末值/线性插值补齐，过长截断）；
   6a. `formant_smooth`（[0,1]）：对 `feats` 的行做时间轴 EMA `y[t] = (1-s)·x[t] + s·y[t-1]`（`y[0]=x[0]`；s=0 时不改动）；
-  7. `protect`：`pitchf <= 0` 的行乘以 `protect`；
+  7. `protect`：未定音行（`pitchf <= 0`）按 `feats = protect·feats + (1−protect)·feats_raw` 与索引混合前的 ContentVec 行混合（`feats_raw` 即第 3 步输出的行，与 `feats` 同形状）；定音行不变；`protect >= 0.5` 不处理；
   8. 生成器：输入 `phone[1,T,768]`、`phone_lengths[1]`、`pitch[1,T]`、`pitchf[1,T]`、`ds[1]`、`rnd[1,192,T]`，输出 `audio[1,1,T*400]`；
   9. 去掉 3 s 填充、按输入长度裁剪；
   9a. `refine_passes`（0..=5）：离线 `convert` 在首次转换完成后，将裁剪后的输出作为输入再走一遍前端+索引+protect+formant 平滑+生成器（后续 pass 使用 `pitch=0`、`proposed_pitch=false`、`refine_passes=0`），最多 `refine_passes` 次；各 pass 的 stage 耗时累加进 metrics；实时路径（`window_hop`、`HopPipeline::run`）配置 >0 时显式报 `Error::Params`；
@@ -72,7 +72,7 @@
 - **门禁（用户明确的最重要指标）**：
   - **长时压测**：持续推流 1 小时（`--ignored` 长档；短档 2 min 常规回归），mock 客户端按实时速度推送。统计 **P95 端到端延迟**（入站时间戳 → 对应出站块发送）与 **分块堆积量**（环形缓冲内待处理样本/块数）；**堆积超过 3 s 音频（10 个 300 ms 分片，`rt_backlog_limit_ms`）时直接 panic**（门禁不通过）。
   - **延迟 P95 ≤ 0.9 × `rt_window_ms`**（窗长百分比门禁，如 500 ms 窗 → 450 ms、1200 ms 窗 → 1080 ms）；稳定运行无丢块/乱序；错误显式返回。
-  - **实时音质**：同一输入（`../real-test.wav`，重采样到 `sample_rate`）下，流式输出对齐段相对离线 `convert` 输出：包络（20 ms RMS 帧）Pearson `≥ 0.90`、F0（自相关，voiced 帧）对数相关 `≥ 0.65`、F0 中位相对误差 `≤ 0.02`、voiced 帧 `≥ 100`（`realtime_quality.rs`）。门禁在固定校准参数档测（`pitch=0`、`index_rate=0.75`、`protect=0.33`、`filter_radius=3`、`highpass=true`；阈值在该档标定；窗参数仍取配置）：实测 `env_r=0.9273`、`f0_r=0.7402`、`f0_med_rel_err=0.0058`、`voiced=378`（三次一致）。默认参数档（`pitch=9/index_rate=0.85/protect=0.15`）实测 `env_r=0.9204`、`f0_r=0.5090`、`f0_med_rel_err=0.0052`、`voiced=401`：高移调下 F0 相关度自然下降，故不用于 F0 相关阈值判定。
+  - **实时音质**：同一输入（`../real-test.wav`，重采样到 `sample_rate`）下，流式输出对齐段相对离线 `convert` 输出：包络（20 ms RMS 帧）Pearson `≥ 0.90`、F0（自相关，voiced 帧）对数相关 `≥ 0.65`、F0 中位相对误差 `≤ 0.02`、voiced 帧 `≥ 100`（`realtime_quality.rs`）。门禁在固定校准参数档测（`pitch=0`、`index_rate=0.75`、`protect=0.33`、`filter_radius=3`、`highpass=true`，并显式关 `f0_autotune`/`proposed_pitch`/`clean_audio`/`rt_vad`；阈值在该档标定；窗参数仍取配置）：实测 `env_r=0.9294`、`f0_r=0.6822`、`f0_med_rel_err=0.0062`、`voiced=372`。默认参数档（`pitch=9/index_rate=0.5/protect=0.2`）：高移调下 F0 相关度自然下降，故不用于 F0 相关阈值判定。
   - 默认实时配置：1200 ms 窗 / 400 ms 步 / 右侧上下文 50 ms / 前端附加 200 ms；其它窗步配置可由 `rt_*` 调整（实测 500/250 右 50 前端附加 0：`env_r=0.8883`、`f0_r=0.6136`；300/100 右 100：`env_r=0.8718`、`f0_r=0.5704`）。
   - **前端增量复用**（`rt_front_ctx_ms`，默认 0 = 整窗重算，与 `rt_front_pad_ms > 0` 互斥）：>0 时每跳仅对窗口尾部 `rt_front_ctx_ms + rt_hop_ms` span 跑 ContentVec/RMVPE，尾部 hop 帧滚动追加进窗口帧缓冲；实测收益 ~1–4%（前端成本由每节点固定开销主导）且包络相关从 0.8718 降到 0.8327（300/100 口径），故默认关闭、可选开启。
 
@@ -132,14 +132,14 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `pitch = 9`（半音，整数；默认提升音高）
   - `f0_method = "rmvpe"`（仅支持 rmvpe，其余显式报错）
   - `sample_rate = 40000`（模型输出采样率，与 `model.toml` 一致）
-  - `index_rate = 0.85`（[0,1]）
+  - `index_rate = 0.5`（[0,1]）
   - `protect = 0.2`（[0,1]）
   - `rms_mix_rate = 0.25`（[0,1]）
   - `filter_radius = 5`（≥3 时须为奇数）
   - `f0_repair = true`（F0 跳变修复开关）
   - `formant_smooth = 0.6`（[0,1]，特征时间轴 EMA 平滑强度，0 = 关）
   - `refine_passes = 0`（0..=5，离线迭代精修次数，0 = 关）
-  - 默认组合（`combo2_p02` 听感选定）：`pitch=9`、`index_rate=0.85`、`protect=0.2`、`filter_radius=5`、`f0_repair=true`、`formant_smooth=0.6`、`refine_passes=0`。
+  - 默认组合（`combo2_p02` 听感选定 + 咬字清晰度调整）：`pitch=9`、`index_rate=0.5`、`protect=0.2`、`filter_radius=5`、`f0_repair=true`、`formant_smooth=0.6`、`refine_passes=0`。
   - `rnd_seed = 42`
   - `highpass = true`（DC 阻断开关，默认开）
   - `f0_autotune = false`、`f0_autotune_strength = 1.0`（[0,1]）
@@ -149,7 +149,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `resample_sr = 0`（0 沿用 `sample_rate`；>0 且 ≥16000 时重采样输出）
   - `export_format = "WAV"`（WAV/MP3/FLAC）
   - `sid = 0`（多说话人 id；单人模型接受但无影响）
-  - 实时（里程碑 2）：`rt_window_ms = 1200`、`rt_hop_ms = 400`（窗长与步长；`hop_ms + right_ctx_ms < window_ms`）、`rt_right_ctx_ms = 50`（输出块右侧上下文；10 ms 倍数）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`，与 `rt_front_pad_ms` 互斥）、`rt_front_pad_ms = 200`（前端两侧附加上下文；0 或 ≥20 的 10 ms 倍数）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = false`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
+  - 实时（里程碑 2）：`rt_window_ms = 1200`、`rt_hop_ms = 400`（窗长与步长；`hop_ms + right_ctx_ms < window_ms`）、`rt_right_ctx_ms = 50`（输出块右侧上下文；10 ms 倍数）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`，与 `rt_front_pad_ms` 互斥）、`rt_front_pad_ms = 200`（前端两侧附加上下文；0 或 ≥20 的 10 ms 倍数）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = true`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`（默认开启 VAD 门控：未判为语音的跳输出零、不进生成器）、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
   - 客户端（`irvc-v2-client` 与 `serve` 共用此文件）：`client_server = "127.0.0.1:17600"`（服务端地址）、`client_capture = "@DEFAULT_SOURCE@"`（空串 = 用默认源；PulseAudio source 名）、`client_playback = "@DEFAULT_SINK@"`（空串 = 用默认 sink；虚拟声卡 sink 名）、`client_dev_rate = 48000`（>0，设备采样率）、`client_dev_block_ms = 20`（>0，设备读写块长）、`client_input_wav = ""`（非空 = WAV 文件模式输入）、`client_output_wav = ""`（非空 = 写 WAV 而不是播放）、`client_duration_ms = 0`（0 = 不限）、`client_stream_id = 1`；模型采样率与发送块长复用同一文件的 `sample_rate` 与 `rt_block_ms`（保证与 `serve` 一致）。
 - 非法值（越界、错类型、未知键）显式报错，不静默回退。
 

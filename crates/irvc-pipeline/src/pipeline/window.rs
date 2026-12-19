@@ -163,6 +163,7 @@ impl OfflinePipeline {
         if t_len == 0 {
             return Err(Error::shape("window produced zero frames"));
         }
+        let raw_feats = feats.clone();
         self.apply_index(&mut feats, t_len)?;
         let up_key = if self.params.proposed_pitch && !self.params.f0_autotune {
             let hop_rows = (self.params.rt_hop_ms as usize / 10).clamp(1, t_len);
@@ -179,7 +180,7 @@ impl OfflinePipeline {
         };
         let (pitch, pitchf) = self.finish_f0(raw_pitchf, up_key);
         self.smooth_formant(&mut feats, t_len, dim, session);
-        self.protect_rows(&mut feats, t_len, &pitchf)?;
+        self.protect_rows(&mut feats, &raw_feats, t_len, &pitchf)?;
         let rnd = session.draw_rnd(t_len)?;
         let inputs = GeneratorInputs {
             feats: &feats,

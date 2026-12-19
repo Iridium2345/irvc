@@ -2,7 +2,7 @@
 pitch = 9
 f0_method = "rmvpe"
 sample_rate = 40000
-index_rate = 0.85
+index_rate = 0.5
 protect = 0.2
 rms_mix_rate = 0.25
 filter_radius = 5
@@ -30,7 +30,7 @@ rt_front_pad_ms = 200
 rt_block_ms = 50
 rt_min_hop_ms = 0
 rt_max_hop_ms = 0
-rt_vad = false
+rt_vad = true
 rt_vad_threshold_low = 0.01
 rt_vad_threshold_high = 0.03
 rt_backlog_limit_ms = 3000

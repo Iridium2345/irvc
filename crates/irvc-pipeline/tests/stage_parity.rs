@@ -71,6 +71,7 @@ fn stage_generator_parity() -> Result<()> {
         return Ok(());
     };
     let feats = golden("feats.npy").expect("feats.npy");
+    let raw = golden("feats_raw.npy").expect("feats_raw.npy");
     let pitch = golden("pitch.npy").expect("pitch.npy");
     let pitchf = golden("pitchf.npy").expect("pitchf.npy");
     let rnd = golden("rnd.npy").expect("rnd.npy");
@@ -81,7 +82,7 @@ fn stage_generator_parity() -> Result<()> {
     let mut smoothed = feats_v.to_vec();
     irvc_pipeline::formant::smooth_rows(&mut smoothed, t_len, 768, p.formant_smooth);
     let pitchf_v = pitchf.as_f32()?;
-    let protected = protect_feats(&smoothed, pitchf_v, p.protect);
+    let protected = protect_feats(&smoothed, raw.as_f32()?, pitchf_v, p.protect);
     let g = Graph::from_file(&model, 42)?;
     let feeds = generator_feeds(t_len, protected, &pitch, pitchf_v, &rnd)?;
     let t = std::time::Instant::now();
