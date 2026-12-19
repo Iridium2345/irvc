@@ -4,19 +4,22 @@
 use irvc_core::{Error, Result};
 
 use crate::config::Params;
+use crate::denoise::DenoiseState;
 use crate::numpy_rng::NumpyRng;
 use crate::realtime::stream_fx::StreamFx;
 
-/// Rolling front-end rows of the current window (ContentVec features and RMVPE
-/// `pitch`/`pitchf`), kept in [`Session`] so the next hop's overlap region
-/// reuses them instead of recomputing the whole window front.
+/// Rolling front-end rows of the current window (ContentVec features and raw
+/// RMVPE F0), kept in [`Session`] so the next hop's overlap region reuses
+/// them instead of recomputing the whole window front.
 #[derive(Default)]
 pub struct FrontRows {
     pub rows: usize,
     pub feats: Vec<f32>,
-    pub pitch: Vec<i64>,
     pub pitchf: Vec<f32>,
 }
+
+/// Cross-window formant smoothing state (see [`crate::formant::EmaState`]).
+pub type FormantState = crate::formant::EmaState;
 
 /// Per-session random noise stream: one generator instance seeded once, drawn
 /// continuously across hops (never reseeded per hop).
@@ -34,6 +37,12 @@ pub struct Session {
     pub front: FrontRows,
     /// Number of front computations (full-window or incremental span) run.
     pub front_builds: u64,
+    /// Session-level `proposed_pitch` semitone offset.
+    pub proposed: ProposedPitch,
+    /// Session-carried noise floor for `clean_audio`.
+    pub denoise: DenoiseState,
+    /// Cross-window formant smoothing state.
+    pub formant: FormantState,
 }
 
 impl Session {
@@ -48,12 +57,78 @@ impl Session {
             hop_index: 0,
             front: FrontRows::default(),
             front_builds: 0,
+            proposed: ProposedPitch::default(),
+            denoise: DenoiseState::default(),
+            formant: FormantState::default(),
         })
     }
 
     /// Draw the next hop's `192 * t_len` standard-normal noise values.
     pub fn draw_rnd(&mut self, t_len: usize) -> Result<Vec<f32>> {
         Ok(self.rng.randn_f32(192 * t_len))
+    }
+}
+
+/// Session-level `proposed_pitch` semitone offset: the raw F0 rows of every hop
+/// accumulate in a bounded buffer and the offset is taken from the median of
+/// the interpolated curve of the whole buffer (the offline whole-file
+/// estimator), with a hysteresis margin so it does not flip between hops.
+#[derive(Default)]
+pub struct ProposedPitch {
+    rows: Vec<f32>,
+    up_key: i32,
+    set: bool,
+}
+
+/// Upper bound of accumulated F0 rows; past it the older half is dropped.
+const MAX_F0_ROWS: usize = 4096;
+/// Extra distance beyond half a semitone required before the offset moves.
+const KEY_HYSTERESIS: f32 = 0.25;
+
+impl ProposedPitch {
+    /// Add this hop's raw F0 rows (`0` = unvoiced) and return the semitone
+    /// offset to apply.
+    pub fn observe(&mut self, pitchf: &[f32], threshold: f32) -> i32 {
+        self.rows.extend_from_slice(pitchf);
+        if self.rows.len() > MAX_F0_ROWS {
+            let drop = self.rows.len() - MAX_F0_ROWS / 2;
+            self.rows.drain(..drop);
+        }
+        let mut v = crate::f0::filled_f0(&self.rows);
+        if v.len() < 2 {
+            return self.up_key;
+        }
+        v.sort_by(f32::total_cmp);
+        let n = v.len();
+        let median = if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            0.5 * (v[n / 2 - 1] + v[n / 2])
+        };
+        if median <= 0.0 || median.is_nan() {
+            return self.up_key;
+        }
+        let cont = 12.0 * (threshold as f64 / median as f64).log2();
+        let candidate = cont.round_ties_even().clamp(-12.0, 12.0) as i32;
+        if !self.set {
+            self.up_key = candidate;
+            self.set = true;
+        } else if candidate != self.up_key
+            && (cont - self.up_key as f64).abs() >= 0.5 + KEY_HYSTERESIS as f64
+        {
+            self.up_key = candidate;
+        }
+        self.up_key
+    }
+
+    /// Current semitone offset.
+    pub fn up_key(&self) -> i32 {
+        self.up_key
+    }
+
+    /// Whether any F0 row has been observed yet.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
 }
 

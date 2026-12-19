@@ -1,7 +1,6 @@
 //! Realtime-vs-offline quality gate: streaming output compared with the
 //! offline whole-file conversion on the same audio (envelope and F0).
-//!
-//! `IRVC_RT_WINDOW_MS` / `IRVC_RT_HOP_MS` override the window geometry, and
+//! `IRVC_RT_WINDOW_MS` / `IRVC_RT_HOP_MS` override the window geometry;
 //! `IRVC_RT_AUDIO` overrides the input WAV (default `real-test.wav`).
 
 use std::path::PathBuf;
@@ -180,6 +179,9 @@ fn params() -> Params {
     p.f0_repair = false;
     p.formant_smooth = 0.0;
     p.highpass = true;
+    p.f0_autotune = false;
+    p.proposed_pitch = false;
+    p.clean_audio = false;
     if let Some(w) = env_u32("IRVC_RT_WINDOW_MS") {
         p.rt_window_ms = w;
     }
@@ -197,13 +199,11 @@ fn params() -> Params {
 }
 
 fn models_missing() -> bool {
-    if require(&model_dir().join("linxi.onnx")).is_none() {
-        eprintln!("skip: models missing");
-        return true;
-    }
-    if require(&audio_path()).is_none() {
-        eprintln!("skip: audio missing");
-        return true;
+    for p in [model_dir().join("linxi.onnx"), audio_path()] {
+        if require(&p).is_none() {
+            eprintln!("skip: input missing: {}", p.display());
+            return true;
+        }
     }
     false
 }

@@ -13,7 +13,8 @@ use std::time::Instant;
 
 use irvc_core::{Error, Result};
 
-use super::stages::{GeneratorInputs, align_lengths};
+use super::align::align_lengths;
+use super::stages::GeneratorInputs;
 use super::{OfflinePipeline, StageBackends};
 use crate::resample;
 

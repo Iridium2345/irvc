@@ -5,18 +5,19 @@
 
 use irvc_core::{Error, Result};
 
-use super::stages::{GeneratorInputs, align_lengths};
+use super::align::align_pitchf;
+use super::stages::GeneratorInputs;
 use super::{OfflinePipeline, StageBackends};
 use crate::post;
 use crate::realtime::state::Session;
 
-/// ContentVec features and RMVPE `(pitch, pitchf)` of one window.
-type WindowFront = (Result<Vec<f32>>, Result<(Vec<i64>, Vec<f32>)>);
+/// ContentVec features and the raw F0 curve of one analysis span.
+type WindowFront = (Result<Vec<f32>>, Result<Vec<f32>>);
 
-/// Front rows and the generator window slice selected from an analysis span.
-type SelectedFront<'a> = (Vec<f32>, Vec<i64>, Vec<f32>, &'a [f32]);
+/// Front rows of an analysis span: raw features and raw F0 rows.
+type SpanRows = (Vec<f32>, Vec<f32>);
 
-/// Run front features and f0 for one window: concurrently when
+/// Run front features and raw F0 for one window: concurrently when
 /// [`StageBackends::front_parallel`] allows it, otherwise sequentially.
 fn front_stages(
     pipe: &OfflinePipeline,
@@ -26,12 +27,12 @@ fn front_stages(
 ) -> WindowFront {
     if !backends.front_parallel() {
         let feats = pipe.run_features(window, backends.features, sr, 0);
-        let f0 = pipe.run_f0(window, backends.f0, sr, 0);
+        let f0 = pipe.f0_curve(window, backends.f0, sr, 0);
         return (feats, f0);
     }
     std::thread::scope(|s| {
         let f = s.spawn(|| pipe.run_features(window, backends.features, sr, 0));
-        let f0 = pipe.run_f0(window, backends.f0, sr, 0);
+        let f0 = pipe.f0_curve(window, backends.f0, sr, 0);
         let feats = match f.join() {
             Ok(r) => r,
             Err(_) => Err(Error::inference("window features thread panicked")),
@@ -50,16 +51,17 @@ fn fit_len(mut audio: Vec<f32>, len: usize) -> Vec<f32> {
     audio
 }
 
-/// Run the front on `span` and align `pitch`/`pitchf` to the feature rows.
+/// Run the front on `span`; returns features and raw F0 rows (no autotune,
+/// pitch shift or quantization.
 pub(super) fn front_rows(
     pipe: &OfflinePipeline,
     backends: &StageBackends<'_>,
     span: &[f32],
     sr: u32,
-) -> Result<(Vec<f32>, Vec<i64>, Vec<f32>)> {
+) -> Result<SpanRows> {
     let (feats_res, f0_res) = front_stages(pipe, backends, span, sr);
     let feats = feats_res?;
-    let (mut pitch, mut pitchf) = f0_res?;
+    let mut pitchf = f0_res?;
     let dim = pipe.meta.feature_dim;
     if dim == 0 || feats.len() % dim != 0 {
         return Err(Error::shape(format!(
@@ -71,8 +73,8 @@ pub(super) fn front_rows(
     if rows == 0 {
         return Err(Error::shape("window produced zero frames"));
     }
-    align_lengths(rows, dim, &mut pitch, &mut pitchf)?;
-    Ok((feats, pitch, pitchf))
+    align_pitchf(rows, &mut pitchf)?;
+    Ok((feats, pitchf))
 }
 
 /// Front on the padded span: run ContentVec/RMVPE on `span`, then slice the
@@ -82,11 +84,11 @@ fn padded_front(
     backends: &StageBackends<'_>,
     span: &[f32],
     sr: u32,
-) -> Result<(Vec<f32>, Vec<i64>, Vec<f32>)> {
+) -> Result<SpanRows> {
     let dim = pipe.meta.feature_dim;
     let pad_rows = pipe.params.rt_front_pad_ms as usize / 10;
     let w_rows = pipe.params.rt_window_ms as usize / 10;
-    let (feats_all, pitch_all, pitchf_all) = front_rows(pipe, backends, span, sr)?;
+    let (feats_all, pitchf_all) = front_rows(pipe, backends, span, sr)?;
     let rows_all = feats_all.len() / dim;
     if pad_rows >= rows_all {
         return Err(Error::shape(format!(
@@ -96,7 +98,6 @@ fn padded_front(
     let take = w_rows.min(rows_all - pad_rows);
     Ok((
         feats_all[pad_rows * dim..(pad_rows + take) * dim].to_vec(),
-        pitch_all[pad_rows..pad_rows + take].to_vec(),
         pitchf_all[pad_rows..pad_rows + take].to_vec(),
     ))
 }
@@ -112,12 +113,12 @@ impl OfflinePipeline {
         span: &'a [f32],
         backends: &StageBackends<'_>,
         session: &mut Session,
-    ) -> Result<SelectedFront<'a>> {
+    ) -> Result<(Vec<f32>, Vec<f32>, &'a [f32])> {
         let sr = self.meta.sample_rate;
         let pad = self.params.rt_front_pad_ms as usize * sr as usize / 1000;
         if pad == 0 {
-            let (f, p, pf) = self.window_front(span, backends, session)?;
-            return Ok((f, p, pf, span));
+            let (f, pf) = self.window_front(span, backends, session)?;
+            return Ok((f, pf, span));
         }
         let w = self.params.rt_window_ms as usize * sr as usize / 1000;
         if span.len() != w + 2 * pad {
@@ -127,15 +128,28 @@ impl OfflinePipeline {
                 w + 2 * pad
             )));
         }
-        let (f, p, pf) = padded_front(self, backends, span, sr)?;
-        Ok((f, p, pf, &span[pad..pad + w]))
+        let (f, pf) = padded_front(self, backends, span, sr)?;
+        Ok((f, pf, &span[pad..pad + w]))
+    }
+
+    /// Cross-window formant EMA over the generator window rows (see
+    /// [`crate::formant::smooth_rows_stream`]).
+    fn smooth_formant(&self, feats: &mut [f32], t_len: usize, dim: usize, session: &mut Session) {
+        let geo = crate::formant::StreamGeo {
+            t_len,
+            dim,
+            strength: self.params.formant_smooth,
+            hop_rows: self.params.rt_hop_ms as usize / 10,
+        };
+        crate::formant::smooth_rows_stream(feats, &geo, &mut session.formant);
     }
 
     /// Process one window: `span` holds `rt_front_pad_ms` of history, the
     /// window, and `rt_front_pad_ms` of lookahead (equal to the window when
     /// the pad is zero). Returns window-length output. Uses the session RNG
-    /// (continuous across hops) and applies the window-local post chain (RMS
-    /// mix, optional denoise `clean_audio`, smoothed peak-normalisation gain).
+    /// (continuous across hops), the session `proposed_pitch` offset and
+    /// noise floor, and applies the window-local post chain (RMS mix, optional
+    /// denoise `clean_audio`, smoothed peak-normalisation gain).
     pub fn window_hop(
         &self,
         span: &[f32],
@@ -143,14 +157,28 @@ impl OfflinePipeline {
         session: &mut Session,
     ) -> Result<Vec<f32>> {
         super::refine::reject_realtime_refine(&self.params)?;
-        let (mut feats, pitch, pitchf, window) = self.select_front(span, backends, session)?;
+        let (mut feats, raw_pitchf, window) = self.select_front(span, backends, session)?;
         let dim = self.meta.feature_dim;
         let t_len = feats.len() / dim;
         if t_len == 0 {
             return Err(Error::shape("window produced zero frames"));
         }
         self.apply_index(&mut feats, t_len)?;
-        crate::formant::smooth_rows(&mut feats, t_len, dim, self.params.formant_smooth);
+        let up_key = if self.params.proposed_pitch && !self.params.f0_autotune {
+            let hop_rows = (self.params.rt_hop_ms as usize / 10).clamp(1, t_len);
+            let fresh = if session.proposed.is_empty() {
+                &raw_pitchf[..]
+            } else {
+                &raw_pitchf[t_len - hop_rows..]
+            };
+            session
+                .proposed
+                .observe(fresh, self.params.proposed_pitch_threshold)
+        } else {
+            0
+        };
+        let (pitch, pitchf) = self.finish_f0(raw_pitchf, up_key);
+        self.smooth_formant(&mut feats, t_len, dim, session);
         self.protect_rows(&mut feats, t_len, &pitchf)?;
         let rnd = session.draw_rnd(t_len)?;
         let inputs = GeneratorInputs {
@@ -179,7 +207,12 @@ fn window_post(
     let sr = pipe.meta.sample_rate;
     post::change_rms(window, &mut audio, sr, pipe.params.rms_mix_rate);
     if pipe.params.clean_audio {
-        audio = crate::denoise::spectral_gate(&audio, sr, pipe.params.clean_strength);
+        audio = crate::denoise::spectral_gate_state(
+            &audio,
+            sr,
+            pipe.params.clean_strength,
+            &mut session.denoise,
+        );
     }
     let peak = audio.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
     let gain = session.gain.target(peak);

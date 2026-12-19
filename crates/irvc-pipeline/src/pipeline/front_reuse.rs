@@ -9,20 +9,17 @@ use super::{OfflinePipeline, StageBackends};
 use crate::realtime::state::{FrontRows, Session};
 
 /// Shift the cached rows left by `hop_rows` and append the new tail rows.
-fn roll_rows(front: &mut FrontRows, dim: usize, hop_rows: usize, tail: (&[f32], &[i64], &[f32])) {
+fn roll_rows(front: &mut FrontRows, dim: usize, hop_rows: usize, tail: (&[f32], &[f32])) {
     front.feats.drain(..hop_rows * dim);
     front.feats.extend_from_slice(tail.0);
-    front.pitch.drain(..hop_rows);
-    front.pitch.extend_from_slice(tail.1);
     front.pitchf.drain(..hop_rows);
-    front.pitchf.extend_from_slice(tail.2);
+    front.pitchf.extend_from_slice(tail.1);
 }
 
 /// Whether the session's cached front rows can serve an incremental update.
 fn cache_usable(front: &FrontRows, dim: usize, hop_rows: usize) -> bool {
     front.rows > hop_rows
         && front.feats.len() == front.rows * dim
-        && front.pitch.len() == front.rows
         && front.pitchf.len() == front.rows
 }
 
@@ -42,10 +39,10 @@ fn incremental_front(
     window: &[f32],
     session: &mut Session,
     geo: &FrontGeo,
-) -> Result<(Vec<f32>, Vec<i64>, Vec<f32>)> {
+) -> Result<(Vec<f32>, Vec<f32>)> {
     let sr = pipe.meta.sample_rate;
     let span = &window[window.len() - (geo.ctx + geo.hop)..];
-    let (feats_s, pitch_s, pitchf_s) = front_rows(pipe, backends, span, sr)?;
+    let (feats_s, pitchf_s) = front_rows(pipe, backends, span, sr)?;
     let span_rows = feats_s.len() / geo.dim;
     if span_rows < geo.hop_rows {
         return Err(Error::shape(format!(
@@ -58,14 +55,10 @@ fn incremental_front(
         &mut session.front,
         geo.dim,
         geo.hop_rows,
-        (
-            &feats_s[start * geo.dim..],
-            &pitch_s[start..],
-            &pitchf_s[start..],
-        ),
+        (&feats_s[start * geo.dim..], &pitchf_s[start..]),
     );
     let f = &session.front;
-    Ok((f.feats.clone(), f.pitch.clone(), f.pitchf.clone()))
+    Ok((f.feats.clone(), f.pitchf.clone()))
 }
 
 impl OfflinePipeline {
@@ -77,7 +70,7 @@ impl OfflinePipeline {
         window: &[f32],
         backends: &StageBackends<'_>,
         session: &mut Session,
-    ) -> Result<(Vec<f32>, Vec<i64>, Vec<f32>)> {
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let sr = self.meta.sample_rate;
         let dim = self.meta.feature_dim;
         let frame = (sr / 100).max(1) as usize;
@@ -92,14 +85,13 @@ impl OfflinePipeline {
             && cache_usable(&session.front, dim, hop_rows);
         session.front_builds += 1;
         if !usable {
-            let (feats, pitch, pitchf) = front_rows(self, backends, window, sr)?;
+            let (feats, pitchf) = front_rows(self, backends, window, sr)?;
             session.front = FrontRows {
                 rows: feats.len() / dim,
                 feats: feats.clone(),
-                pitch: pitch.clone(),
                 pitchf: pitchf.clone(),
             };
-            return Ok((feats, pitch, pitchf));
+            return Ok((feats, pitchf));
         }
         let geo = FrontGeo {
             dim,

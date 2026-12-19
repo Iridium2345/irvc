@@ -152,6 +152,22 @@ pub fn proposed_pitch_up_key(f0: &[f32], threshold: f32) -> i32 {
     key.clamp(-12.0, 12.0) as i32
 }
 
+/// Unvoiced rows linearly interpolated between voiced ones and clamped outside
+/// them (what `proposed_pitch` takes its median over); empty when no row is
+/// voiced.
+pub(crate) fn filled_f0(f0: &[f32]) -> Vec<f32> {
+    let valid: Vec<usize> = f0
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v > 0.0)
+        .map(|(i, _)| i)
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    interp_over(f0, &valid)
+}
+
 /// Linear interpolation over the voiced indices, clamping outside them
 /// (`numpy.interp` over `valid_f0`).
 fn interp_over(f0: &[f32], valid: &[usize]) -> Vec<f32> {

@@ -3,6 +3,9 @@
 
 use irvc_core::{Error, Result};
 use irvc_pipeline::config::Params;
+use irvc_pipeline::denoise::{DenoiseState, spectral_gate_state};
+use irvc_pipeline::f0;
+use irvc_pipeline::realtime::state::ProposedPitch;
 use irvc_pipeline::{f0_repair, formant};
 
 #[test]
@@ -32,6 +35,90 @@ fn formant_smooth_handles_short_and_empty() {
     let mut empty: Vec<f32> = Vec::new();
     formant::smooth_rows(&mut empty, 0, 2, 0.9);
     assert!(empty.is_empty());
+}
+
+#[test]
+fn formant_stream_ema_matches_one_pass_over_overlapping_windows() {
+    // 12 rows x 2 features; windows of 4 rows advancing by 2 rows (hop).
+    let dim = 2usize;
+    let rows = 12usize;
+    let window = 4usize;
+    let hop = 2usize;
+    let x: Vec<f32> = (0..rows * dim).map(|i| (i as f32 * 0.7).sin()).collect();
+    let mut whole = x.clone();
+    formant::smooth_rows(&mut whole, rows, dim, 0.6);
+    let mut state = formant::EmaState::default();
+    let mut streamed = x.clone();
+    let geo = formant::StreamGeo {
+        t_len: window,
+        dim,
+        strength: 0.6,
+        hop_rows: hop,
+    };
+    let mut start = 0usize;
+    while start + window <= rows {
+        let w = &mut streamed[start * dim..(start + window) * dim];
+        formant::smooth_rows_stream(w, &geo, &mut state);
+        start += hop;
+    }
+    // The last window's rows must match the one-pass EMA.
+    let last = (start - hop) * dim;
+    for i in last..rows * dim {
+        assert!(
+            (streamed[i] - whole[i]).abs() < 1e-5,
+            "row sample {i}: {} != {}",
+            streamed[i],
+            whole[i]
+        );
+    }
+}
+
+#[test]
+fn proposed_pitch_offset_uses_accumulated_stream_median() {
+    // Windows whose individual medians would give different offsets: the
+    // session offset must follow the accumulated median (the offline rule).
+    let mut pp = ProposedPitch::default();
+    let low = vec![110.0f32; 40];
+    let high = vec![200.0f32; 40];
+    let mut all = Vec::new();
+    let mut key = 0;
+    for round in 0..6 {
+        let w: &[f32] = if round % 2 == 0 { &low } else { &high };
+        all.extend_from_slice(w);
+        key = pp.observe(w, 155.0);
+    }
+    let want = f0::proposed_pitch_up_key(&all, 155.0);
+    assert_eq!(key, want, "stream offset must match the accumulated median");
+    assert_eq!(pp.up_key(), want);
+}
+
+#[test]
+fn denoise_floor_is_carried_across_windows() {
+    let mut state = DenoiseState::default();
+    let quiet: Vec<f32> = (0..4096)
+        .map(|i| 0.002 * (i as f32 * std::f32::consts::TAU * 440.0 / 16000.0).sin())
+        .collect();
+    let loud: Vec<f32> = quiet.iter().map(|v| v * 10.0).collect();
+    let _ = spectral_gate_state(&quiet, 16000, 0.5, &mut state);
+    let after_quiet: Vec<f32> = state.floors().to_vec();
+    assert!(!after_quiet.is_empty(), "floors must be initialized");
+    let _ = spectral_gate_state(&loud, 16000, 0.5, &mut state);
+    let after_loud = state.floors();
+    // A carried floor moves only part of the way to the louder window's own
+    // floor instead of jumping to it.
+    let mut fresh = DenoiseState::default();
+    let _ = spectral_gate_state(&loud, 16000, 0.5, &mut fresh);
+    let local = fresh.floors();
+    for ((c, l), a) in after_loud.iter().zip(local).zip(&after_quiet) {
+        assert!(
+            *c < *l,
+            "carried floor {c} must be below the loud local floor {l}"
+        );
+        assert!(
+            *c > *a,
+            "carried floor {c} must be above the quiet floor {a}"
+        );
+    }
 }
 
 #[test]

@@ -67,13 +67,17 @@ impl OfflinePipeline {
         Ok(feats)
     }
 
-    pub(super) fn run_f0(
+    /// Raw F0 curve of `wav_main` (Hz, one row per `F0_HOP_16K` at `sr`):
+    /// RMVPE on the padded, resampled, optionally high-passed audio,
+    /// interpolated to the frame grid, with the median filter and optional
+    /// jump repair — before autotune, pitch shift and quantization.
+    pub(super) fn f0_curve(
         &self,
         wav_main: &[f32],
         backend: &dyn Backend,
         sr: u32,
         pad_seconds: usize,
-    ) -> Result<(Vec<i64>, Vec<f32>)> {
+    ) -> Result<Vec<f32>> {
         let pad_main = sr as usize * pad_seconds;
         let wav_padded = audio::reflect_pad(wav_main, pad_main, pad_main);
         let wav16 = resample::resample(&wav_padded, sr, HUBERT_SR)?;
@@ -93,16 +97,16 @@ impl OfflinePipeline {
         if self.params.f0_repair {
             pitchf = crate::f0_repair::repair(&pitchf);
         }
+        Ok(pitchf)
+    }
+
+    /// Apply the configured F0 adjustment — `f0_autotune` when enabled,
+    /// otherwise the semitone shift `pitch + up_key` — and quantize.
+    pub(super) fn finish_f0(&self, mut pitchf: Vec<f32>, up_key: i32) -> (Vec<i64>, Vec<f32>) {
         if self.params.f0_autotune {
             pitchf = f0::autotune_f0(&pitchf, self.params.f0_autotune_strength);
         } else {
-            let shift = if self.params.proposed_pitch {
-                let up = f0::proposed_pitch_up_key(&pitchf, self.params.proposed_pitch_threshold);
-                self.params.pitch + up
-            } else {
-                self.params.pitch
-            };
-            let mult = 2.0f64.powf(shift as f64 / 12.0) as f32;
+            let mult = 2.0f64.powf((self.params.pitch + up_key) as f64 / 12.0) as f32;
             if mult != 1.0 {
                 for v in pitchf.iter_mut() {
                     *v *= mult;
@@ -110,7 +114,24 @@ impl OfflinePipeline {
             }
         }
         let pitch = f0::quantize_pitch(&pitchf, 0);
-        Ok((pitch, pitchf))
+        (pitch, pitchf)
+    }
+
+    /// Offline F0: the raw curve, then the whole-file `proposed_pitch` offset.
+    pub(super) fn run_f0(
+        &self,
+        wav_main: &[f32],
+        backend: &dyn Backend,
+        sr: u32,
+        pad_seconds: usize,
+    ) -> Result<(Vec<i64>, Vec<f32>)> {
+        let pitchf = self.f0_curve(wav_main, backend, sr, pad_seconds)?;
+        let up_key = if self.params.proposed_pitch && !self.params.f0_autotune {
+            f0::proposed_pitch_up_key(&pitchf, self.params.proposed_pitch_threshold)
+        } else {
+            0
+        };
+        Ok(self.finish_f0(pitchf, up_key))
     }
 
     pub(super) fn protect_rows(
@@ -192,47 +213,4 @@ impl OfflinePipeline {
 
 pub(super) fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
-}
-
-pub(super) fn align_lengths(
-    t_len: usize,
-    dim: usize,
-    pitch: &mut Vec<i64>,
-    pitchf: &mut Vec<f32>,
-) -> Result<()> {
-    if pitch.len() < t_len {
-        let last = pitch.last().copied().unwrap_or(1);
-        pitch.resize(t_len, last);
-    } else {
-        pitch.truncate(t_len);
-    }
-    if pitchf.len() < t_len {
-        *pitchf = f0::interp_uniform(pitchf, t_len);
-    } else {
-        pitchf.truncate(t_len);
-    }
-    if pitch.len() != t_len || pitchf.len() != t_len {
-        return Err(Error::shape("align_lengths: unexpected sizes"));
-    }
-    let _ = dim;
-    Ok(())
-}
-
-pub(super) fn trim_output(
-    audio_padded: &[f32],
-    pad_main: usize,
-    original_length: usize,
-) -> Result<Vec<f32>> {
-    if audio_padded.len() < pad_main {
-        return Err(Error::shape(format!(
-            "generator output {} shorter than pad {pad_main}",
-            audio_padded.len()
-        )));
-    }
-    let end = (pad_main + original_length).min(audio_padded.len());
-    let mut out = audio_padded[pad_main..end].to_vec();
-    if out.len() < original_length {
-        out.resize(original_length, 0.0);
-    }
-    Ok(out)
 }

@@ -1,5 +1,6 @@
 //! Offline voice-conversion pipeline: ContentVec + RMVPE + index + generator + post.
 
+mod align;
 mod cache;
 mod convert;
 mod front_reuse;

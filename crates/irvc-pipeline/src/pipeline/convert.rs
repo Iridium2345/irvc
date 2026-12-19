@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use irvc_core::{Error, Result};
 
+use super::align::{align_lengths, trim_output};
 use super::refine::{StageMs, refine_pipeline};
-use super::stages::{GeneratorInputs, align_lengths, ms_since, trim_output};
+use super::stages::{GeneratorInputs, ms_since};
 use super::{ConvertMetrics, ConvertResult, OfflinePipeline, PAD_SECONDS, StageBackends};
 use crate::post;
 use crate::resample;

@@ -116,6 +116,51 @@ fn synthesise(spec: &[f32], n_frames: usize, floors: &[f32], keep: f32, len: usi
     (0..len).map(|i| acc[pad + i] / norm[pad + i]).collect()
 }
 
+/// Session noise-floor state for streaming `clean_audio`: the per-bin floor
+/// carried across windows so the gate does not re-estimate from one window
+/// alone.
+#[derive(Default)]
+pub struct DenoiseState {
+    floors: Vec<f32>,
+}
+
+impl DenoiseState {
+    /// Current per-bin noise floor (empty before the first gated window).
+    pub fn floors(&self) -> &[f32] {
+        &self.floors
+    }
+}
+
+/// Weight of the new window's per-bin median floor in the carried estimate.
+const FLOOR_ALPHA: f32 = 0.2;
+
+/// Gate `x` using a session-carried noise floor: the window's per-bin median
+/// magnitude is blended into `state` with weight `FLOOR_ALPHA` and the carried
+/// floor gates the window. Output length equals `x.len()`.
+pub fn spectral_gate_state(
+    x: &[f32],
+    _sr: u32,
+    strength: f32,
+    state: &mut DenoiseState,
+) -> Vec<f32> {
+    if x.is_empty() || strength <= 0.0 {
+        return x.to_vec();
+    }
+    let padded = reflect_pad(x, FFT_SIZE / 2, FFT_SIZE / 2);
+    let n_frames = 1 + (padded.len() - FFT_SIZE) / HOP;
+    let spec = analyse(&padded, n_frames);
+    let local = bin_floors(&spec, n_frames);
+    if state.floors.len() != N_BINS {
+        state.floors = local;
+    } else {
+        for (f, l) in state.floors.iter_mut().zip(&local) {
+            *f = (1.0 - FLOOR_ALPHA) * *f + FLOOR_ALPHA * *l;
+        }
+    }
+    let floors = state.floors.clone();
+    synthesise(&spec, n_frames, &floors, 1.0 - strength, x.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
