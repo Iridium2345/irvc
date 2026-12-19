@@ -38,6 +38,12 @@ pub(super) fn validate_extra(p: &Params) -> Result<()> {
 }
 
 fn validate_realtime(p: &Params) -> Result<()> {
+    validate_rt_window(p)?;
+    validate_rt_front(p)?;
+    validate_rt_vad(p)
+}
+
+fn validate_rt_window(p: &Params) -> Result<()> {
     if p.rt_window_ms < 10 {
         return Err(Error::params(format!(
             "rt_window_ms {} must be >= 10",
@@ -67,6 +73,38 @@ fn validate_realtime(p: &Params) -> Result<()> {
             )));
         }
     }
+    Ok(())
+}
+
+fn validate_rt_front(p: &Params) -> Result<()> {
+    if p.rt_front_ctx_ms == 0 {
+        return Ok(());
+    }
+    if !p.rt_front_ctx_ms.is_multiple_of(10)
+        || !p.rt_window_ms.is_multiple_of(10)
+        || !p.rt_hop_ms.is_multiple_of(10)
+    {
+        return Err(Error::params(format!(
+            "rt_front_ctx_ms {} / rt_window_ms {} / rt_hop_ms {} must be multiples of 10",
+            p.rt_front_ctx_ms, p.rt_window_ms, p.rt_hop_ms
+        )));
+    }
+    if p.rt_min_hop_ms > 0 || p.rt_max_hop_ms > 0 {
+        return Err(Error::params(
+            "rt_front_ctx_ms requires fixed rt_hop_ms (dynamic hop range not supported)",
+        ));
+    }
+    let span = p.rt_front_ctx_ms as u64 + p.rt_hop_ms as u64;
+    if span >= p.rt_window_ms as u64 {
+        return Err(Error::params(format!(
+            "rt_front_ctx_ms {} + rt_hop_ms {} must be < rt_window_ms {}",
+            p.rt_front_ctx_ms, p.rt_hop_ms, p.rt_window_ms
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rt_vad(p: &Params) -> Result<()> {
     if !(p.rt_vad_threshold_low > 0.0
         && p.rt_vad_threshold_low < p.rt_vad_threshold_high
         && p.rt_vad_threshold_high.is_finite())

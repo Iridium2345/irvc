@@ -69,7 +69,9 @@
 - **门禁（用户明确的最重要指标）**：
   - **长时压测**：持续推流 1 小时（`--ignored` 长档；短档 2 min 常规回归），mock 客户端按实时速度推送。统计 **P95 端到端延迟**（入站时间戳 → 对应出站块发送）与 **分块堆积量**（环形缓冲内待处理样本/块数）；**堆积超过 3 s 音频（10 个 300 ms 分片）时直接 panic**（门禁不通过）。
   - 延迟 P95 ≤ 500 ms；稳定运行无丢块/乱序；错误显式返回。
+  - **实时音质**：同一输入（`../real-test.wav`，重采样到 `sample_rate`）下，流式输出对齐段相对离线 `convert` 输出：包络（20 ms RMS 帧）Pearson `≥ 0.80`、F0（自相关，voiced 帧）对数相关 `≥ 0.50`、F0 中位相对误差 `≤ 0.02`、voiced 帧 `≥ 100`（`realtime_quality.rs`）。实测默认 300/100：`env_r=0.8718`、`f0_r=0.5704`、`f0_med_rel_err=0.0077`、`voiced=354`。
   - 三组标准配置（每跳实测）：300 ms 窗 / 100 ms 步、400 ms 窗 / 200 ms 步、500 ms 窗 / 250 ms 步。
+  - **前端增量复用**（`rt_front_ctx_ms`，默认 0 = 整窗重算）：>0 时每跳仅对窗口尾部 `rt_front_ctx_ms + rt_hop_ms` span 跑 ContentVec/RMVPE，尾部 hop 帧滚动追加进窗口帧缓冲；实测收益 ~1–4%（前端成本由每节点固定开销主导）且包络相关从 0.8718 降到 0.8327，故默认关闭、可选开启。
 
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `irvc-v2.toml`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
@@ -128,7 +130,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `resample_sr = 0`（0 沿用 `sample_rate`；>0 且 ≥16000 时重采样输出）
   - `export_format = "WAV"`（WAV/MP3/FLAC）
   - `sid = 0`（多说话人 id；单人模型接受但无影响）
-  - 实时（里程碑 2）：`rt_window_ms = 300`、`rt_hop_ms = 100`（窗长与步长，`hop_ms ≤ window_ms`）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = false`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
+  - 实时（里程碑 2）：`rt_window_ms = 300`、`rt_hop_ms = 100`（窗长与步长，`hop_ms ≤ window_ms`）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = false`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
 - 非法值（越界、错类型、未知键）显式报错，不静默回退。
 
 ### 库接口（概念；具体签名在设计定）

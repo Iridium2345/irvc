@@ -7,6 +7,17 @@ use crate::config::Params;
 use crate::numpy_rng::NumpyRng;
 use crate::realtime::stream_fx::StreamFx;
 
+/// Rolling front-end rows of the current window (ContentVec features and RMVPE
+/// `pitch`/`pitchf`), kept in [`Session`] so the next hop's overlap region
+/// reuses them instead of recomputing the whole window front.
+#[derive(Default)]
+pub struct FrontRows {
+    pub rows: usize,
+    pub feats: Vec<f32>,
+    pub pitch: Vec<i64>,
+    pub pitchf: Vec<f32>,
+}
+
 /// Per-session random noise stream: one generator instance seeded once, drawn
 /// continuously across hops (never reseeded per hop).
 pub struct Session {
@@ -19,6 +30,10 @@ pub struct Session {
     pub hop: HopCtrl,
     /// Number of hops processed so far.
     pub hop_index: u64,
+    /// Rolling front rows for the current window.
+    pub front: FrontRows,
+    /// Number of front computations (full-window or incremental span) run.
+    pub front_builds: u64,
 }
 
 impl Session {
@@ -31,6 +46,8 @@ impl Session {
             gain: GainEma::default(),
             hop: HopCtrl::new(params.rt_hop_ms, params.rt_min_hop_ms, params.rt_max_hop_ms),
             hop_index: 0,
+            front: FrontRows::default(),
+            front_builds: 0,
         })
     }
 
