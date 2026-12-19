@@ -208,7 +208,7 @@ mod stub {
     impl PulseIn {
         pub fn open(_device: &str, _rate: u32) -> Result<Self> {
             Err(Error::backend(
-                "audio device I/O is not implemented on this platform; use --input-wav",
+                "audio device I/O is not implemented on this platform; use client_input_wav",
             ))
         }
         pub fn read_f32(&mut self, _samples: usize) -> Result<Vec<f32>> {
@@ -222,7 +222,7 @@ mod stub {
     impl PulseOut {
         pub fn open(_device: &str, _rate: u32) -> Result<Self> {
             Err(Error::backend(
-                "audio device I/O is not implemented on this platform; use --output-wav",
+                "audio device I/O is not implemented on this platform; use client_output_wav",
             ))
         }
         pub fn write_f32(&mut self, _x: &[f32]) -> Result<()> {

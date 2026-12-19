@@ -81,12 +81,12 @@
 - **范围**：采集麦克风 → TCP 帧流送 `irvc-v2 serve` → 回推音频播放到虚拟声卡设备（其他应用把它当麦克风）；Linux 先行（本机验证），Windows 随后移植；不做音频设备枚举 UI，不做多连接，不做 UDP。
 - **传输**：TCP，复用服务端 22 字节帧协议（`irvc_pipeline::realtime::frame`）；`TCP_NODELAY`；客户端按 `rt_block_ms`（默认 50 ms）墙钟节拍推块，不一次灌整段（否则触发服务端 3 s 堆积门禁 panic）；收帧与发送并发线程；服务端断开/帧错误显式返回错误退出非零。
 - **客户端重采样**：采集设备采样率（默认 48000）→ 模型 `sample_rate`（40000）在客户端做（`irvc_pipeline::resample::resample`，按块完成，保留相位表）；回推音频由模型采样率 → 播放设备采样率同样在客户端完成；帧头 sample_rate 恒为模型采样率（与服务端校验一致）。
-- **音频 I/O 后端（Linux）**：PulseAudio/PipeWire 协议（`libpulse-simple` FFI）默认：采集 `pa_simple_read` 读 `pa_stream_peek/read` 风格——采集 `pa_simple_read(pa_simple, buf, bytes, &err)` 读 s16le 单声道 48k → f32；播放 `pa_simple_write` 写回；`--capture <source>`、`--playback <sink>` 默认 `@DEFAULT_SOURCE@` / `@DEFAULT_SINK@`。无音频设备的环境支持文件模式 `--input-wav <wav> --output-wav <wav>`（同节拍、同换算，用于无桌面验证与 CI）。
-- **虚拟声卡（现成，不自研驱动）**：Linux 用 PipeWire/PulseAudio `module-null-sink`（`pactl load-module module-null-sink sink_name=irvc_vout`）：客户端 `--playback irvc_vout`，其他应用选择该 sink 的 monitor `irvc_vout.monitor` 作为麦克风；文档给出命令与 `pactl` 校验。Windows 侧计划用 VB-CABLE（`CABLE Input` 播放 / `CABLE Output` 作麦克风），本轮不做。
+- **音频 I/O 后端（Linux）**：PulseAudio/PipeWire 协议（`libpulse-simple` FFI）默认：采集 `pa_simple_read` 读 s16le 单声道 `client_dev_rate` → f32；播放 `pa_simple_write` 写回；设备名取配置的 `client_capture` / `client_playback`（空串用默认源/sink）。无音频设备的环境支持文件模式 `client_input_wav` / `client_output_wav` 非空（同节拍、同换算，用于无桌面验证与 CI）。
+- **虚拟声卡（现成，不自研驱动）**：Linux 用 PipeWire/PulseAudio `module-null-sink`（`pactl load-module module-null-sink sink_name=irvc_vout`）：配置 `client_playback = "irvc_vout"`，其他应用选择该 sink 的 monitor `irvc_vout.monitor` 作为麦克风；文档给出命令与 `pactl` 校验。Windows 侧计划用 VB-CABLE（`CABLE Input` 播放 / `CABLE Output` 作麦克风），本轮不做。
 - **延迟**：客户端只加采集块（默认 10–20 ms）+ 发送节拍对齐（≤ 一个块）+ 播放缓冲（默认 3 × 20 ms 设备块）；报告端到端（采集时间戳 → 播放写出的样本）P95 与丢块计数；不设服务端之外的新延迟门禁。
-- **CLI**：`irvc-v2-client [--server 127.0.0.1:17600] [--capture <src>] [--playback <sink>] [--sample-rate 40000] [--block-ms 50] [--dev-rate 48000] [--dev-block-ms 20] [--input-wav <in>] [--output-wav <out>] [--duration-ms <n>] [--stream-id 1]`；成功结束打印 `ok: frames_sent=<n> frames_recv=<n> out_samples=<n>`。
+- **CLI 与配置**：`irvc-v2-client [--config <toml>]`（默认仓根 `irvc-v2.toml`，与 `serve` 共用同一份配置；`IRVC_V2_CONFIG` 可改）；所有客户端参数从该 TOML 的 `client_*` 键读取（见配置节），不再有逐项命令行标志；成功结束打印 `ok: frames_sent=<n> frames_recv=<n> out_samples=<n>`。
 - **库接口**：新 crate `irvc-client`（bin `irvc-v2-client`）：`link`（TCP 收发与节拍）、`audio`（Linux Pulse 采集/播放 + WAV 文件后端）、`cli`（参数解析）。不依赖 `irvc-pipeline` 推理部分，只依赖 `irvc-pipeline::realtime::frame`、`resample` 与 `irvc-core`（实际通过 path 依赖 `irvc-pipeline`，接受它的编译依赖）。
-- **不变量**：客户端不修改服务端协议与 `serve`；错误通过返回值传到 `main` 并退出非零；发送块长与 `--block-ms` 一致；WAV 文件模式端到端与真实设备路径共用同一 link 与重采样代码。
+- **不变量**：客户端不修改服务端协议与 `serve`；错误通过返回值传到 `main` 并退出非零；发送块长与 `rt_block_ms` 一致；WAV 文件模式端到端与真实设备路径共用同一 link 与重采样代码。
 
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `irvc-v2.toml`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
@@ -133,12 +133,13 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `f0_method = "rmvpe"`（仅支持 rmvpe，其余显式报错）
   - `sample_rate = 40000`（模型输出采样率，与 `model.toml` 一致）
   - `index_rate = 0.85`（[0,1]）
-  - `protect = 0.15`（[0,1]）
+  - `protect = 0.2`（[0,1]）
   - `rms_mix_rate = 0.25`（[0,1]）
-  - `filter_radius = 3`（≥3 时须为奇数）
-  - `f0_repair = false`（F0 跳变修复开关）
-  - `formant_smooth = 0.0`（[0,1]，特征时间轴 EMA 平滑强度，0 = 关）
+  - `filter_radius = 5`（≥3 时须为奇数）
+  - `f0_repair = true`（F0 跳变修复开关）
+  - `formant_smooth = 0.6`（[0,1]，特征时间轴 EMA 平滑强度，0 = 关）
   - `refine_passes = 0`（0..=5，离线迭代精修次数，0 = 关）
+  - 默认组合（`combo2_p02` 听感选定）：`pitch=9`、`index_rate=0.85`、`protect=0.2`、`filter_radius=5`、`f0_repair=true`、`formant_smooth=0.6`、`refine_passes=0`。
   - `rnd_seed = 42`
   - `highpass = true`（DC 阻断开关，默认开）
   - `f0_autotune = false`、`f0_autotune_strength = 1.0`（[0,1]）
@@ -149,6 +150,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `export_format = "WAV"`（WAV/MP3/FLAC）
   - `sid = 0`（多说话人 id；单人模型接受但无影响）
   - 实时（里程碑 2）：`rt_window_ms = 1200`、`rt_hop_ms = 400`（窗长与步长；`hop_ms + right_ctx_ms < window_ms`）、`rt_right_ctx_ms = 50`（输出块右侧上下文；10 ms 倍数）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`，与 `rt_front_pad_ms` 互斥）、`rt_front_pad_ms = 200`（前端两侧附加上下文；0 或 ≥20 的 10 ms 倍数）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = false`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
+  - 客户端（`irvc-v2-client` 与 `serve` 共用此文件）：`client_server = "127.0.0.1:17600"`（服务端地址）、`client_capture = "@DEFAULT_SOURCE@"`（空串 = 用默认源；PulseAudio source 名）、`client_playback = "@DEFAULT_SINK@"`（空串 = 用默认 sink；虚拟声卡 sink 名）、`client_dev_rate = 48000`（>0，设备采样率）、`client_dev_block_ms = 20`（>0，设备读写块长）、`client_input_wav = ""`（非空 = WAV 文件模式输入）、`client_output_wav = ""`（非空 = 写 WAV 而不是播放）、`client_duration_ms = 0`（0 = 不限）、`client_stream_id = 1`；模型采样率与发送块长复用同一文件的 `sample_rate` 与 `rt_block_ms`（保证与 `serve` 一致）。
 - 非法值（越界、错类型、未知键）显式报错，不静默回退。
 
 ### 库接口（概念；具体签名在设计定）

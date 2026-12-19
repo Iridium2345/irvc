@@ -56,9 +56,26 @@ pub(super) fn set_core(p: &mut Params, key: &str, v: toml::Value) -> Result<()> 
         "rt_vad_threshold_high" => p.rt_vad_threshold_high = v.into_f32(key)?,
         "rt_backlog_limit_ms" => p.rt_backlog_limit_ms = v.into_f32(key)?,
         "rt_listen" => p.rt_listen = v.into_string(key)?,
+        other if other.starts_with("client_") => set_client(p, other, v)?,
         other => {
             return Err(Error::params(format!("unknown config key `{other}`")));
         }
+    }
+    Ok(())
+}
+
+fn set_client(p: &mut Params, key: &str, v: toml::Value) -> Result<()> {
+    match key {
+        "client_server" => p.client_server = v.into_string(key)?,
+        "client_capture" => p.client_capture = v.into_string(key)?,
+        "client_playback" => p.client_playback = v.into_string(key)?,
+        "client_dev_rate" => p.client_dev_rate = int_u32(v, key)?,
+        "client_dev_block_ms" => p.client_dev_block_ms = int_u32(v, key)?,
+        "client_input_wav" => p.client_input_wav = v.into_string(key)?,
+        "client_output_wav" => p.client_output_wav = v.into_string(key)?,
+        "client_duration_ms" => p.client_duration_ms = int_u64(v, key)?,
+        "client_stream_id" => p.client_stream_id = int_u32(v, key)?,
+        other => return Err(Error::params(format!("unknown config key `{other}`"))),
     }
     Ok(())
 }

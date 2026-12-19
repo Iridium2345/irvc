@@ -14,6 +14,41 @@ E2E = ROOT / "deploy" / "onnx-e2e"
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "golden"
 
 
+def f0_repair(f0):
+    """Mirror Rust `f0_repair::repair`: replace voiced jumps beyond 1.5x the
+    voiced neighbourhood (+-2 frames, >=3 voiced) median."""
+    f0 = np.asarray(f0, dtype=np.float32)
+    out = f0.copy()
+    n = len(f0)
+    ratio = np.float32(1.5)
+    for t in range(n):
+        if f0[t] <= 0:
+            continue
+        lo = max(0, t - 2)
+        hi = min(n, t + 3)
+        nb = np.sort(f0[lo:hi][f0[lo:hi] > 0])
+        if len(nb) < 3:
+            continue
+        med = nb[len(nb) // 2]
+        if f0[t] > np.float32(med * ratio) or np.float32(f0[t] * ratio) < med:
+            out[t] = med
+    return out
+
+
+def formant_smooth(hubert, strength):
+    """Mirror Rust `formant::smooth_rows`: temporal EMA over the time axis of
+    hubert [1, 768, T], y[t] = (1-s)*x[t] + s*y[t-1]."""
+    s = float(strength)
+    if s <= 0.0 or hubert.shape[2] < 2:
+        return hubert
+    s = np.float32(min(s, 1.0))
+    k = np.float32(1.0) - s
+    out = hubert.astype(np.float32, copy=True)
+    for t in range(1, out.shape[2]):
+        out[:, :, t] = k * out[:, :, t] + s * out[:, :, t - 1]
+    return out
+
+
 def main() -> int:
     try:
         sys.path.insert(0, str(E2E / ".venv" / "lib" / "python3.12" / "site-packages"))
@@ -87,6 +122,9 @@ def main() -> int:
                 int((filter_radius - 1) / 2) : -int((filter_radius - 1) / 2)
             ]
 
+        if bool(params.get("f0_repair", False)):
+            pitchf = f0_repair(pitchf)
+
         pitch_shift = int(params.get("pitch", 0))
         pitchf = pitchf * (2 ** (pitch_shift / 12))
         f0_min, f0_max = 50, 1100
@@ -125,6 +163,7 @@ def main() -> int:
             hubert = rvc.apply_index(hubert, index, big_npy, index_rate)
 
         feats_blended = hubert.squeeze(0).transpose(1, 0).astype(np.float32)
+        hubert = formant_smooth(hubert, params.get("formant_smooth", 0.0))
 
         protect = float(params.get("protect", 0.33))
         hubert = rvc.apply_protection(hubert, pitchf, protect)

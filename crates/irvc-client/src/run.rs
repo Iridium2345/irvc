@@ -25,7 +25,7 @@ pub struct ClientStats {
     pub max_send_lag_ms: f64,
 }
 
-/// Capture source: PulseAudio input or a WAV file (`--input-wav`).
+/// Capture source: PulseAudio input or a WAV file (`client_input_wav`).
 enum Source {
     Wav { samples: Vec<f32>, pos: usize },
     Pulse(PulseIn),

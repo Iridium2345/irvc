@@ -1,10 +1,12 @@
-//! Command-line options of `irvc-v2-client`.
+//! Options of `irvc-v2-client`, read from the shared flat TOML config
+//! (`client_*` keys plus `sample_rate` and `rt_block_ms`).
 
 use std::path::PathBuf;
 
 use irvc_core::{Error, Result};
+use irvc_pipeline::config::Params;
 
-/// Client options; defaults match the server's `rt_block_ms` and model rate.
+/// Client options; defaults mirror the `client_*` TOML keys.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientOpts {
     pub server: String,
@@ -22,59 +24,53 @@ pub struct ClientOpts {
 
 impl Default for ClientOpts {
     fn default() -> Self {
-        Self {
-            server: "127.0.0.1:17600".to_string(),
-            capture: None,
-            playback: None,
-            sample_rate: 40000,
-            block_ms: 50,
-            dev_rate: 48000,
-            dev_block_ms: 20,
-            input_wav: None,
-            output_wav: None,
-            duration_ms: None,
-            stream_id: 1,
-        }
+        Self::from_params(&Params::default()).expect("default client options")
     }
 }
 
-/// Parse `irvc-v2-client` arguments into [`ClientOpts`].
-pub fn parse_args(args: &[String]) -> Result<ClientOpts> {
-    let mut o = ClientOpts::default();
-    let mut i = 0usize;
-    while i < args.len() {
-        let key = args[i].as_str();
-        let val = |i: &mut usize| -> Result<&String> {
-            *i += 1;
-            args.get(*i)
-                .ok_or_else(|| Error::params(format!("missing value for `{key}`")))
+impl ClientOpts {
+    /// Map the shared config onto client options: empty device/wav strings and
+    /// a zero duration mean "unset"; sample rate and block length come from
+    /// the server-side keys so both ends stay aligned.
+    pub fn from_params(p: &Params) -> Result<Self> {
+        let non_empty = |s: &str| -> Option<String> {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
         };
-        match key {
-            "--server" => o.server = val(&mut i)?.clone(),
-            "--capture" => o.capture = Some(val(&mut i)?.clone()),
-            "--playback" => o.playback = Some(val(&mut i)?.clone()),
-            "--sample-rate" => o.sample_rate = int_u32(val(&mut i)?, key)?,
-            "--block-ms" => o.block_ms = int_u32(val(&mut i)?, key)?,
-            "--dev-rate" => o.dev_rate = int_u32(val(&mut i)?, key)?,
-            "--dev-block-ms" => o.dev_block_ms = int_u32(val(&mut i)?, key)?,
-            "--input-wav" => o.input_wav = Some(PathBuf::from(val(&mut i)?)),
-            "--output-wav" => o.output_wav = Some(PathBuf::from(val(&mut i)?)),
-            "--duration-ms" => o.duration_ms = Some(int_u64(val(&mut i)?, key)?),
-            "--stream-id" => o.stream_id = int_u32(val(&mut i)?, key)?,
-            other => return Err(Error::params(format!("unknown option `{other}`"))),
-        }
-        i += 1;
+        let path = |s: &str| -> Option<PathBuf> {
+            if s.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(s))
+            }
+        };
+        let o = Self {
+            server: p.client_server.clone(),
+            capture: non_empty(&p.client_capture),
+            playback: non_empty(&p.client_playback),
+            sample_rate: p.sample_rate,
+            block_ms: p.rt_block_ms,
+            dev_rate: p.client_dev_rate,
+            dev_block_ms: p.client_dev_block_ms,
+            input_wav: path(&p.client_input_wav),
+            output_wav: path(&p.client_output_wav),
+            duration_ms: (p.client_duration_ms > 0).then_some(p.client_duration_ms),
+            stream_id: p.client_stream_id,
+        };
+        validate(&o)?;
+        Ok(o)
     }
-    validate(&o)?;
-    Ok(o)
 }
 
 fn validate(o: &ClientOpts) -> Result<()> {
     for (name, v) in [
-        ("sample-rate", o.sample_rate),
-        ("block-ms", o.block_ms),
-        ("dev-rate", o.dev_rate),
-        ("dev-block-ms", o.dev_block_ms),
+        ("sample_rate", o.sample_rate),
+        ("block_ms", o.block_ms),
+        ("client_dev_rate", o.dev_rate),
+        ("client_dev_block_ms", o.dev_block_ms),
     ] {
         if v == 0 {
             return Err(Error::params(format!("{name} must be > 0")));
@@ -83,12 +79,43 @@ fn validate(o: &ClientOpts) -> Result<()> {
     Ok(())
 }
 
-fn int_u32(s: &str, key: &str) -> Result<u32> {
-    s.parse()
-        .map_err(|_| Error::params(format!("bad value for {key}: {s}")))
+/// Parse `irvc-v2-client` arguments: only `--config <toml>` is accepted; all
+/// options come from the TOML file (default `irvc-v2.toml` via
+/// [`irvc_pipeline::config_path`]).
+pub fn parse_args(args: &[String]) -> Result<ClientOpts> {
+    let mut config: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::params("missing value for `--config`"))?;
+                if config.is_some() {
+                    return Err(Error::params("duplicate option `--config`"));
+                }
+                config = Some(PathBuf::from(v));
+            }
+            other => return Err(Error::params(format!("unknown option `{other}`"))),
+        }
+        i += 1;
+    }
+    let path = config.unwrap_or_else(irvc_pipeline::config_path);
+    let p = Params::from_file(&path)?;
+    p.validate_config()?;
+    ClientOpts::from_params(&p)
 }
 
-fn int_u64(s: &str, key: &str) -> Result<u64> {
-    s.parse()
-        .map_err(|_| Error::params(format!("bad value for {key}: {s}")))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_params_default() {
+        let o = ClientOpts::default();
+        let p = Params::default();
+        let q = ClientOpts::from_params(&p).expect("map");
+        assert_eq!(o, q);
+    }
 }

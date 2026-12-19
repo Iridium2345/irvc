@@ -78,8 +78,10 @@ fn stage_generator_parity() -> Result<()> {
     let p = Params::from_file(&irvc_pipeline::config_path())?;
     let t_len = feats.shape[0];
     let feats_v = feats.as_f32()?;
+    let mut smoothed = feats_v.to_vec();
+    irvc_pipeline::formant::smooth_rows(&mut smoothed, t_len, 768, p.formant_smooth);
     let pitchf_v = pitchf.as_f32()?;
-    let protected = protect_feats(feats_v, pitchf_v, p.protect);
+    let protected = protect_feats(&smoothed, pitchf_v, p.protect);
     let g = Graph::from_file(&model, 42)?;
     let feeds = generator_feeds(t_len, protected, &pitch, pitchf_v, &rnd)?;
     let t = std::time::Instant::now();
@@ -164,6 +166,9 @@ fn rmvpe_pitch(
     let mut pitchf = irvc_pipeline::f0::interp_uniform(&f0, pitch_len);
     if p.filter_radius >= 3 {
         pitchf = irvc_pipeline::f0::median_filter(&pitchf, p.filter_radius);
+    }
+    if p.f0_repair {
+        pitchf = irvc_pipeline::f0_repair::repair(&pitchf);
     }
     let mult = 2.0f64.powf(p.pitch as f64 / 12.0) as f32;
     if mult != 1.0 {

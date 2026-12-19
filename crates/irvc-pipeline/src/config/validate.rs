@@ -41,6 +41,12 @@ pub(super) fn validate_extra(p: &Params) -> Result<()> {
         )));
     }
     validate_realtime(p)?;
+    if p.client_dev_rate == 0 {
+        return Err(Error::params("client_dev_rate must be > 0"));
+    }
+    if p.client_dev_block_ms == 0 {
+        return Err(Error::params("client_dev_block_ms must be > 0"));
+    }
     Ok(())
 }
 

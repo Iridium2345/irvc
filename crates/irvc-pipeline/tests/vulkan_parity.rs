@@ -36,8 +36,10 @@ fn vulkan_generator_parity() -> Result<()> {
     let t_len = feats.shape[0];
     let p = Params::from_file(&irvc_pipeline::config_path())?;
     let feats_v = feats.as_f32()?;
+    let mut smoothed = feats_v.to_vec();
+    irvc_pipeline::formant::smooth_rows(&mut smoothed, t_len, 768, p.formant_smooth);
     let pitchf_v = pitchf.as_f32()?;
-    let protected = protect_feats(feats_v, pitchf_v, p.protect);
+    let protected = protect_feats(&smoothed, pitchf_v, p.protect);
     let g = Graph::from_file(&model, 42)?;
     let feeds = generator_feeds(t_len, protected, &pitch, pitchf_v, &rnd)?;
     let t = std::time::Instant::now();

@@ -11,12 +11,12 @@ fn defaults_match_spec() {
     assert!((p.index_rate - 0.85).abs() < 1e-6);
     assert_eq!(p.f0_method, "rmvpe");
     assert_eq!(p.sample_rate, 40000);
-    assert!((p.protect - 0.15).abs() < 1e-6);
-    assert!(!p.f0_repair);
-    assert!((p.formant_smooth - 0.0).abs() < 1e-6);
+    assert!((p.protect - 0.2).abs() < 1e-6);
+    assert!(p.f0_repair);
+    assert!((p.formant_smooth - 0.6).abs() < 1e-6);
     assert_eq!(p.refine_passes, 0);
     assert!((p.rms_mix_rate - 0.25).abs() < 1e-6);
-    assert_eq!(p.filter_radius, 3);
+    assert_eq!(p.filter_radius, 5);
     assert_eq!(p.rnd_seed, 42);
     assert!(p.highpass, "highpass defaults on");
     assert!(!p.f0_autotune);
@@ -59,8 +59,11 @@ sid = 1\n";
     assert_eq!(p.export_format, ExportFormat::Flac);
     assert_eq!(p.sid, 1);
     // untouched keys keep defaults
-    assert_eq!(p.filter_radius, 3);
+    assert_eq!(p.filter_radius, 5);
     assert!((p.index_rate - 0.85).abs() < 1e-6);
+    assert!((p.protect - 0.2).abs() < 1e-6);
+    assert!(p.f0_repair);
+    assert!((p.formant_smooth - 0.6).abs() < 1e-6);
     p.validate_config().expect("parsed config is valid");
 }
 

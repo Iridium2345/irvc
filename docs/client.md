@@ -2,6 +2,7 @@
 
 采集麦克风 → TCP 帧流送 `irvc-v2 serve` → 把变声后的音频播放到虚拟声卡设备（其他应用把它当麦克风）。
 Linux 使用 PulseAudio/PipeWire 的 `libpulse-simple`；无音频设备时可用 WAV 文件模式。
+客户端没有逐项命令行参数：全部设置从与 `serve` 共用的 TOML 配置读取（`--config <toml>`，默认仓根 `irvc-v2.toml`，`IRVC_V2_CONFIG` 可改）。
 
 ## 使用（Linux）
 
@@ -17,43 +18,49 @@ irvc-v2 serve --backend hybrid --config irvc-v2.toml
 pactl load-module module-null-sink sink_name=irvc_vout sink_properties=device.description=irvc_vout
 ```
 
-客户端把变声结果播放到 `irvc_vout`，通话/会议软件把输入麦克风选为 **Monitor of irvc_vout**（`irvc_vout.monitor`）：
+在 `irvc-v2.toml` 里把 `client_playback` 改成 `irvc_vout`（`client_capture` 留 `@DEFAULT_SOURCE@` 用默认麦克风），通话/会议软件把输入麦克风选为 **Monitor of irvc_vout**（`irvc_vout.monitor`）：
 
 ```bash
-irvc-v2-client --capture <真实麦克风 source> --playback irvc_vout
+irvc-v2-client --config irvc-v2.toml
 ```
 
-`--capture` 缺省用 `@DEFAULT_SOURCE@`，`--playback` 缺省用 `@DEFAULT_SINK@`（此时请用 `--playback irvc_vout`）。
 `pactl list short sources` 查看 source 名；`pactl list short sinks` 查看 sink 名。要撤掉虚拟声卡：`pactl unload-module <id>`（id 由 `pactl load-module` 输出）。
 
 ### WAV 文件模式（无设备验证 / 排障）
 
+在配置里设置 `client_input_wav` 与 `client_output_wav`（路径用绝对路径或相对当前目录）：
+
+```toml
+client_input_wav = "../real-test.wav"
+client_output_wav = "/tmp/out_48k.wav"
+```
+
 ```bash
 # 服务端用 --once 处理一条连接后退出
 irvc-v2 serve --backend hybrid --once &
-irvc-v2-client --input-wav ../real-test.wav --output-wav /tmp/out_48k.wav
+irvc-v2-client --config irvc-v2.toml
 ```
 
-客户端按实时节拍推送（每 50 ms 一块），输出为设备采样率（默认 48 kHz）的 WAV。
+客户端按实时节拍推送（每 `rt_block_ms` 一块），输出为设备采样率（`client_dev_rate`，默认 48 kHz）的 WAV。
 
-## 参数
+## 配置键（与 `serve` 共用 `irvc-v2.toml`）
 
-| 参数 | 默认 | 说明 |
+| 键 | 默认 | 说明 |
 |---|---|---|
-| `--server` | `127.0.0.1:17600` | 服务端地址（与 `serve --listen` 一致） |
-| `--capture` | `@DEFAULT_SOURCE@` | PulseAudio 采集设备（麦克风或某个 source 名） |
-| `--playback` | `@DEFAULT_SINK@` | PulseAudio 播放设备（虚拟声卡 sink 名） |
-| `--sample-rate` | `40000` | 模型采样率（须与服务端一致） |
-| `--block-ms` | `50` | 发送块长，须与服务端 `rt_block_ms` 一致 |
-| `--dev-rate` | `48000` | 设备采样率（客户端负责 48k↔40k 重采样） |
-| `--dev-block-ms` | `20` | 设备读写块长 |
-| `--input-wav <in>` | — | 用 WAV 文件代替麦克风采集 |
-| `--output-wav <out>` | — | 把回推音频写成 WAV（设备采样率）而不是播放 |
-| `--duration-ms <n>` | — | 采集时长（毫秒）；缺省持续运行直到出错或 Ctrl-C |
-| `--stream-id` | `1` | 帧头流 id（单连接固定 1） |
+| `client_server` | `"127.0.0.1:17600"` | 服务端地址（与 `serve --listen` 一致） |
+| `client_capture` | `"@DEFAULT_SOURCE@"` | PulseAudio 采集设备（麦克风或 source 名）；空串 = 默认源 |
+| `client_playback` | `"@DEFAULT_SINK@"` | PulseAudio 播放设备（虚拟声卡 sink 名）；空串 = 默认 sink |
+| `client_dev_rate` | `48000` | 设备采样率（>0；客户端负责 48k↔40k 重采样） |
+| `client_dev_block_ms` | `20` | 设备读写块长（>0） |
+| `client_input_wav` | `""` | 非空 = 用 WAV 文件代替麦克风采集 |
+| `client_output_wav` | `""` | 非空 = 把回推音频写成 WAV 而不是播放 |
+| `client_duration_ms` | `0` | 采集时长（毫秒）；0 = 持续运行直到出错或 Ctrl-C |
+| `client_stream_id` | `1` | 帧头流 id（单连接固定 1） |
+
+模型采样率与发送块长复用同一份配置的 `sample_rate` 与 `rt_block_ms`（保证与 `serve` 一致，无需重复填写）。
 
 成功结束打印一行：`ok: frames_sent=<n> frames_recv=<n> out_samples=<n> max_send_lag_ms=<f>`。
-错误（连不上服务端、服务端中途断开、Pulse 打开/读写失败、未知参数）打印 `error: ...` 并退出码 1。
+错误（连不上服务端、服务端中途断开、Pulse 打开/读写失败、配置未知键/越界值、未知命令行参数）打印 `error: ...` 并退出码 1。
 
 ## 延迟与注意
 

@@ -171,13 +171,14 @@ fn compare(p: &Params) -> Result<Compare> {
 }
 
 fn params() -> Params {
-    let cfg = config_path();
-    let mut p = Params::from_file(&cfg).expect("config");
+    let mut p = Params::from_file(&config_path()).expect("config");
     // Gate calibration profile (thresholds are calibrated here; see docs/spec.md).
     p.pitch = 0;
     p.index_rate = 0.75;
     p.protect = 0.33;
     p.filter_radius = 3;
+    p.f0_repair = false;
+    p.formant_smooth = 0.0;
     p.highpass = true;
     if let Some(w) = env_u32("IRVC_RT_WINDOW_MS") {
         p.rt_window_ms = w;

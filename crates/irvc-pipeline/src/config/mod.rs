@@ -57,6 +57,15 @@ pub struct Params {
     pub rt_vad_threshold_high: f32,
     pub rt_backlog_limit_ms: f32,
     pub rt_listen: String,
+    pub client_server: String,
+    pub client_capture: String,
+    pub client_playback: String,
+    pub client_dev_rate: u32,
+    pub client_dev_block_ms: u32,
+    pub client_input_wav: String,
+    pub client_output_wav: String,
+    pub client_duration_ms: u64,
+    pub client_stream_id: u32,
 }
 
 impl Default for Params {
@@ -66,11 +75,11 @@ impl Default for Params {
             index_rate: 0.85,
             f0_method: "rmvpe".to_string(),
             sample_rate: 40000,
-            protect: 0.15,
+            protect: 0.2,
             rms_mix_rate: 0.25,
-            filter_radius: 3,
-            f0_repair: false,
-            formant_smooth: 0.0,
+            filter_radius: 5,
+            f0_repair: true,
+            formant_smooth: 0.6,
             refine_passes: 0,
             rnd_seed: 42,
             highpass: true,
@@ -98,6 +107,15 @@ impl Default for Params {
             rt_vad_threshold_high: 0.03,
             rt_backlog_limit_ms: 3000.0,
             rt_listen: "127.0.0.1:17600".to_string(),
+            client_server: "127.0.0.1:17600".to_string(),
+            client_capture: "@DEFAULT_SOURCE@".to_string(),
+            client_playback: "@DEFAULT_SINK@".to_string(),
+            client_dev_rate: 48000,
+            client_dev_block_ms: 20,
+            client_input_wav: String::new(),
+            client_output_wav: String::new(),
+            client_duration_ms: 0,
+            client_stream_id: 1,
         }
     }
 }
