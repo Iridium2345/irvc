@@ -33,6 +33,8 @@ fn engine_cfg(p: &Params) -> EngineConfig {
         sample_rate: p.sample_rate,
         window_ms: p.rt_window_ms,
         hop_ms: p.rt_hop_ms,
+        right_ctx_ms: p.rt_right_ctx_ms,
+        front_pad_ms: p.rt_front_pad_ms,
         block_ms: p.rt_block_ms,
         min_hop_ms: p.rt_min_hop_ms,
         max_hop_ms: p.rt_max_hop_ms,
@@ -158,7 +160,7 @@ fn compare(p: &Params) -> Result<Compare> {
         let out = engine.push_block(chunk, Instant::now())?;
         streamed.extend_from_slice(&out);
     }
-    let ctx = (cfg.window_samples() - cfg.hop_samples()) / 2;
+    let ctx = cfg.window_samples() - cfg.hop_samples() - cfg.right_ctx_samples();
     let wall: Vec<f64> = engine.stats().hop_wall_ms.clone();
     Ok(Compare {
         offline: offline.samples,
@@ -176,6 +178,12 @@ fn params() -> Params {
     }
     if let Some(h) = env_u32("IRVC_RT_HOP_MS") {
         p.rt_hop_ms = h;
+    }
+    if let Some(r) = env_u32("IRVC_RT_RIGHT_CTX_MS") {
+        p.rt_right_ctx_ms = r;
+    }
+    if let Some(pad) = env_u32("IRVC_RT_FRONT_PAD_MS") {
+        p.rt_front_pad_ms = pad;
     }
     p.validate_config().expect("valid realtime config");
     p
@@ -224,8 +232,8 @@ fn realtime_stream_quality_matches_offline() -> Result<()> {
     );
     assert!(!wall.is_empty(), "no hop walls recorded");
     // Quality gate (see docs/spec.md, realtime section).
-    assert!(env_r >= 0.80, "envelope correlation {env_r:.4} < 0.80");
-    assert!(f0_r >= 0.50, "F0 correlation {f0_r:.4} < 0.50");
+    assert!(env_r >= 0.90, "envelope correlation {env_r:.4} < 0.90");
+    assert!(f0_r >= 0.65, "F0 correlation {f0_r:.4} < 0.65");
     assert!(
         f0_err <= 0.02,
         "F0 median relative error {f0_err:.4} > 0.02"

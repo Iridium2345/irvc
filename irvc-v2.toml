@@ -19,9 +19,11 @@ resample_sr = 0
 export_format = "WAV"
 sid = 0
 # Realtime streaming engine (milestone 2).
-rt_window_ms = 300
-rt_hop_ms = 100
+rt_window_ms = 1200
+rt_hop_ms = 400
+rt_right_ctx_ms = 50
 rt_front_ctx_ms = 0
+rt_front_pad_ms = 200
 rt_block_ms = 50
 rt_min_hop_ms = 0
 rt_max_hop_ms = 0

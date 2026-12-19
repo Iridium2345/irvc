@@ -31,6 +31,8 @@ fn engine_cfg(p: &Params) -> EngineConfig {
         sample_rate: p.sample_rate,
         window_ms: p.rt_window_ms,
         hop_ms: p.rt_hop_ms,
+        right_ctx_ms: p.rt_right_ctx_ms,
+        front_pad_ms: p.rt_front_pad_ms,
         block_ms: p.rt_block_ms,
         min_hop_ms: p.rt_min_hop_ms,
         max_hop_ms: p.rt_max_hop_ms,
@@ -104,10 +106,11 @@ fn run_stream(p: &Params, duration_ms: u64) -> Result<ServeStats> {
         generator: &vk,
     };
     let cfg = engine_cfg(p);
+    let mut warm_session = Session::new(p)?;
+    let warm = vec![0.0f32; cfg.span_samples()];
+    let _ = pipe.window_hop(&warm, &backends, &mut warm_session)?;
     let mut session = Session::new(p)?;
     let mut fx = StreamFx::new(&p.post, p.sample_rate);
-    let warm = vec![0.0f32; cfg.window_samples()];
-    let _ = pipe.window_hop(&warm, &backends, &mut session)?;
     let mut engine =
         StreamEngine::new(cfg, |w: &[f32]| pipe.window_hop(w, &backends, &mut session));
     let listener =
@@ -125,6 +128,12 @@ fn params_with_window() -> Params {
     }
     if h > 0 {
         p.rt_hop_ms = h;
+    }
+    if let Ok(v) = std::env::var("IRVC_RT_RIGHT_CTX_MS") {
+        p.rt_right_ctx_ms = v.parse().expect("IRVC_RT_RIGHT_CTX_MS");
+    }
+    if let Ok(v) = std::env::var("IRVC_RT_FRONT_PAD_MS") {
+        p.rt_front_pad_ms = v.parse().expect("IRVC_RT_FRONT_PAD_MS");
     }
     p.validate_config().expect("valid realtime config");
     p
@@ -146,11 +155,13 @@ fn realtime_tcp_roundtrip() -> Result<()> {
     }
     let p = params_with_window();
     let st = run_stream(&p, 3000)?;
+    let budget = engine_cfg(&p).latency_budget_ms();
     assert!(st.frames_out > 0, "no output frames");
     assert!(
-        st.p95_latency_ms <= 500.0,
-        "p95 latency {:.1} ms exceeds 500 ms budget",
-        st.p95_latency_ms
+        st.p95_latency_ms <= budget,
+        "p95 latency {:.1} ms exceeds {:.1} ms budget (90% of window)",
+        st.p95_latency_ms,
+        budget
     );
     assert!(
         st.max_backlog_ms <= p.rt_backlog_limit_ms as f64,
@@ -170,6 +181,7 @@ fn realtime_stress_gate() -> Result<()> {
     let duration = env_u64("IRVC_RT_STRESS_MS", 120_000);
     let t = Instant::now();
     let st = run_stream(&p, duration)?;
+    let budget = engine_cfg(&p).latency_budget_ms();
     println!(
         "stress done in {:.1} s: frames_out={} p95_latency_ms={:.1} max_backlog_ms={:.1}",
         t.elapsed().as_secs_f64(),
@@ -183,9 +195,10 @@ fn realtime_stress_gate() -> Result<()> {
         duration
     );
     assert!(
-        st.p95_latency_ms <= 500.0,
-        "p95 latency {:.1} ms exceeds 500 ms gate",
-        st.p95_latency_ms
+        st.p95_latency_ms <= budget,
+        "p95 latency {:.1} ms exceeds {:.1} ms gate (90% of window)",
+        st.p95_latency_ms,
+        budget
     );
     assert!(
         st.max_backlog_ms <= p.rt_backlog_limit_ms as f64,
@@ -204,8 +217,14 @@ fn realtime_stress_one_hour() -> Result<()> {
     }
     let p = params_with_window();
     let st = run_stream(&p, 3_600_000)?;
+    let budget = engine_cfg(&p).latency_budget_ms();
     assert!(st.frames_out > 0);
-    assert!(st.p95_latency_ms <= 500.0, "p95 {:.1}", st.p95_latency_ms);
+    assert!(
+        st.p95_latency_ms <= budget,
+        "p95 {:.1} exceeds {:.1} ms gate (90% of window)",
+        st.p95_latency_ms,
+        budget
+    );
     assert!(
         st.max_backlog_ms <= p.rt_backlog_limit_ms as f64,
         "backlog {:.1}",

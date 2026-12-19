@@ -10,6 +10,8 @@ fn cfg(sample_rate: u32, window_ms: u32, hop_ms: u32) -> EngineConfig {
         sample_rate,
         window_ms,
         hop_ms,
+        right_ctx_ms: (window_ms - hop_ms) / 2,
+        front_pad_ms: 0,
         block_ms: 100,
         min_hop_ms: 0,
         max_hop_ms: 0,
@@ -20,6 +22,66 @@ fn cfg(sample_rate: u32, window_ms: u32, hop_ms: u32) -> EngineConfig {
     }
 }
 
+#[test]
+fn right_context_moves_chunk_toward_window_end() {
+    let mut c = cfg(1000, 300, 100);
+    c.right_ctx_ms = 50; // ctx = 300 - 100 - 50 = 150
+    let mut eng = StreamEngine::new(c, identity);
+    let input: Vec<f32> = (0..1000).map(|i| i as f32).collect();
+    let mut out = Vec::new();
+    for block in input.chunks(100) {
+        out.extend(eng.push_block(block, Instant::now()).expect("push"));
+    }
+    assert_eq!(out.len(), 800);
+    assert_eq!(out, input[150..950].to_vec());
+}
+
+#[test]
+fn latency_budget_is_ninety_percent_of_window() {
+    for (window_ms, budget) in [(300, 270.0), (400, 360.0), (500, 450.0), (1000, 900.0)] {
+        let c = cfg(1000, window_ms, window_ms / 2);
+        assert!((c.latency_budget_ms() - budget).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn front_pad_adds_history_and_lookahead_to_the_span() {
+    // 1000 Hz: window 300, hop 100, right ctx 100 => ctx 100, front pad 50.
+    let mut c = cfg(1000, 300, 100);
+    c.front_pad_ms = 50;
+    let spans = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<f32>>::new()));
+    let s2 = spans.clone();
+    let mut eng = StreamEngine::new(c, move |span: &[f32]| {
+        s2.lock().unwrap().push(span.to_vec());
+        Ok(span[50..350].to_vec())
+    });
+    let input: Vec<f32> = (0..1200).map(|i| i as f32).collect();
+    let mut out = Vec::new();
+    for block in input.chunks(100) {
+        out.extend(eng.push_block(block, Instant::now()).expect("push"));
+    }
+    let got = spans.lock().unwrap();
+    assert_eq!(
+        got.len(),
+        9,
+        "1200 samples with 50 lookahead fill 9 hops of 100"
+    );
+    assert!(got.iter().all(|s| s.len() == 400), "span = 300 + 2*50");
+    assert_eq!(
+        got[0][..50],
+        [0.0; 50],
+        "zero history before the stream start"
+    );
+    assert_eq!(got[0][50..400], input[..350].to_vec());
+    assert_eq!(
+        got[1][..50],
+        input[50..100].to_vec(),
+        "history carries dropped samples"
+    );
+    assert_eq!(got[1][50..400], input[100..450].to_vec());
+    assert_eq!(out[..100], input[100..200].to_vec());
+    assert_eq!(out[100..200], input[200..300].to_vec());
+}
 fn identity(w: &[f32]) -> Result<Vec<f32>> {
     Ok(w.to_vec())
 }

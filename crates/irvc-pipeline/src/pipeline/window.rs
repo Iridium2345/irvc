@@ -1,18 +1,20 @@
 //! One realtime window through the front, index, protect, generator and the
 //! window-local post steps. Overlap-save in the engine supplies the context;
-//! the front rows are kept in the session so each hop only computes the
-//! trailing span (`rt_front_ctx_ms` context + hop) and appends its last hop
-//! rows to the cached window rows.
+//! with `rt_front_pad_ms` the front runs on the window extended by that much
+//! history and lookahead, and only the window rows feed the generator.
 
 use irvc_core::{Error, Result};
 
 use super::stages::{GeneratorInputs, align_lengths};
 use super::{OfflinePipeline, StageBackends};
 use crate::post;
-use crate::realtime::state::{FrontRows, Session};
+use crate::realtime::state::Session;
 
 /// ContentVec features and RMVPE `(pitch, pitchf)` of one window.
 type WindowFront = (Result<Vec<f32>>, Result<(Vec<i64>, Vec<f32>)>);
+
+/// Front rows and the generator window slice selected from an analysis span.
+type SelectedFront<'a> = (Vec<f32>, Vec<i64>, Vec<f32>, &'a [f32]);
 
 /// Run front features and f0 for one window: concurrently when
 /// [`StageBackends::front_parallel`] allows it, otherwise sequentially.
@@ -49,7 +51,7 @@ fn fit_len(mut audio: Vec<f32>, len: usize) -> Vec<f32> {
 }
 
 /// Run the front on `span` and align `pitch`/`pitchf` to the feature rows.
-fn front_rows(
+pub(super) fn front_rows(
     pipe: &OfflinePipeline,
     backends: &StageBackends<'_>,
     span: &[f32],
@@ -73,121 +75,75 @@ fn front_rows(
     Ok((feats, pitch, pitchf))
 }
 
-/// Shift the cached rows left by `hop_rows` and append the new tail rows.
-fn roll_rows(front: &mut FrontRows, dim: usize, hop_rows: usize, tail: (&[f32], &[i64], &[f32])) {
-    front.feats.drain(..hop_rows * dim);
-    front.feats.extend_from_slice(tail.0);
-    front.pitch.drain(..hop_rows);
-    front.pitch.extend_from_slice(tail.1);
-    front.pitchf.drain(..hop_rows);
-    front.pitchf.extend_from_slice(tail.2);
-}
-
-/// Whether the session's cached front rows can serve an incremental update.
-fn cache_usable(front: &FrontRows, dim: usize, hop_rows: usize) -> bool {
-    front.rows > hop_rows
-        && front.feats.len() == front.rows * dim
-        && front.pitch.len() == front.rows
-        && front.pitchf.len() == front.rows
-}
-
-/// Geometry of the incremental front path.
-struct FrontGeo {
-    dim: usize,
-    hop_rows: usize,
-    hop: usize,
-    ctx: usize,
-}
-
-/// Incremental front: compute only the trailing `ctx + hop` span, roll its
-/// last `hop_rows` rows into the cached window rows and return them.
-fn incremental_front(
+/// Front on the padded span: run ContentVec/RMVPE on `span`, then slice the
+/// rows of the generator window (`pad` samples in from either side).
+fn padded_front(
     pipe: &OfflinePipeline,
     backends: &StageBackends<'_>,
-    window: &[f32],
-    session: &mut Session,
-    geo: &FrontGeo,
+    span: &[f32],
+    sr: u32,
 ) -> Result<(Vec<f32>, Vec<i64>, Vec<f32>)> {
-    let sr = pipe.meta.sample_rate;
-    let span = &window[window.len() - (geo.ctx + geo.hop)..];
-    let (feats_s, pitch_s, pitchf_s) = front_rows(pipe, backends, span, sr)?;
-    let span_rows = feats_s.len() / geo.dim;
-    if span_rows < geo.hop_rows {
+    let dim = pipe.meta.feature_dim;
+    let pad_rows = pipe.params.rt_front_pad_ms as usize / 10;
+    let w_rows = pipe.params.rt_window_ms as usize / 10;
+    let (feats_all, pitch_all, pitchf_all) = front_rows(pipe, backends, span, sr)?;
+    let rows_all = feats_all.len() / dim;
+    if pad_rows >= rows_all {
         return Err(Error::shape(format!(
-            "front span rows {span_rows} < hop rows {}",
-            geo.hop_rows
+            "padded front rows {rows_all} <= pad rows {pad_rows}"
         )));
     }
-    let start = span_rows - geo.hop_rows;
-    roll_rows(
-        &mut session.front,
-        geo.dim,
-        geo.hop_rows,
-        (
-            &feats_s[start * geo.dim..],
-            &pitch_s[start..],
-            &pitchf_s[start..],
-        ),
-    );
-    let f = &session.front;
-    Ok((f.feats.clone(), f.pitch.clone(), f.pitchf.clone()))
+    let take = w_rows.min(rows_all - pad_rows);
+    Ok((
+        feats_all[pad_rows * dim..(pad_rows + take) * dim].to_vec(),
+        pitch_all[pad_rows..pad_rows + take].to_vec(),
+        pitchf_all[pad_rows..pad_rows + take].to_vec(),
+    ))
 }
 
 impl OfflinePipeline {
-    /// Front rows for one window: incremental when `rt_front_ctx_ms > 0` and
-    /// the cached rows align with this window, otherwise the whole window is
-    /// computed and cached for the next hop.
-    fn window_front(
+    /// Front rows and the generator window slice for one analysis span.
+    ///
+    /// `span` holds `rt_front_pad_ms` of history, the window, and
+    /// `rt_front_pad_ms` of lookahead (and equals the window when the pad is
+    /// zero).
+    fn select_front<'a>(
         &self,
-        window: &[f32],
+        span: &'a [f32],
         backends: &StageBackends<'_>,
         session: &mut Session,
-    ) -> Result<(Vec<f32>, Vec<i64>, Vec<f32>)> {
+    ) -> Result<SelectedFront<'a>> {
         let sr = self.meta.sample_rate;
-        let dim = self.meta.feature_dim;
-        let frame = (sr / 100).max(1) as usize;
-        let ctx = self.params.rt_front_ctx_ms as usize * sr as usize / 1000;
-        let hop = self.params.rt_hop_ms as usize * sr as usize / 1000;
-        let hop_rows = hop / frame;
-        let usable = ctx > 0
-            && window.len().is_multiple_of(frame)
-            && ctx.is_multiple_of(frame)
-            && hop.is_multiple_of(frame)
-            && hop < window.len()
-            && cache_usable(&session.front, dim, hop_rows);
-        session.front_builds += 1;
-        if !usable {
-            let (feats, pitch, pitchf) = front_rows(self, backends, window, sr)?;
-            session.front = FrontRows {
-                rows: feats.len() / dim,
-                feats: feats.clone(),
-                pitch: pitch.clone(),
-                pitchf: pitchf.clone(),
-            };
-            return Ok((feats, pitch, pitchf));
+        let pad = self.params.rt_front_pad_ms as usize * sr as usize / 1000;
+        if pad == 0 {
+            let (f, p, pf) = self.window_front(span, backends, session)?;
+            return Ok((f, p, pf, span));
         }
-        let geo = FrontGeo {
-            dim,
-            hop_rows,
-            hop,
-            ctx,
-        };
-        incremental_front(self, backends, window, session, &geo)
+        let w = self.params.rt_window_ms as usize * sr as usize / 1000;
+        if span.len() != w + 2 * pad {
+            return Err(Error::shape(format!(
+                "window span {} != {}",
+                span.len(),
+                w + 2 * pad
+            )));
+        }
+        let (f, p, pf) = padded_front(self, backends, span, sr)?;
+        Ok((f, p, pf, &span[pad..pad + w]))
     }
 
-    /// Process one realtime window (samples at the model sample rate) and
-    /// return window-length output. Uses the session RNG (continuous across
-    /// hops) and applies the window-local post chain (RMS mix, optional
-    /// denoise `clean_audio`, smoothed peak-normalisation gain).
+    /// Process one window: `span` holds `rt_front_pad_ms` of history, the
+    /// window, and `rt_front_pad_ms` of lookahead (equal to the window when
+    /// the pad is zero). Returns window-length output. Uses the session RNG
+    /// (continuous across hops) and applies the window-local post chain (RMS
+    /// mix, optional denoise `clean_audio`, smoothed peak-normalisation gain).
     pub fn window_hop(
         &self,
-        window: &[f32],
+        span: &[f32],
         backends: &StageBackends<'_>,
         session: &mut Session,
     ) -> Result<Vec<f32>> {
-        let sr = self.meta.sample_rate;
+        let (mut feats, pitch, pitchf, window) = self.select_front(span, backends, session)?;
         let dim = self.meta.feature_dim;
-        let (mut feats, pitch, pitchf) = self.window_front(window, backends, session)?;
         let t_len = feats.len() / dim;
         if t_len == 0 {
             return Err(Error::shape("window produced zero frames"));
@@ -202,21 +158,33 @@ impl OfflinePipeline {
             rnd: &rnd,
             t_len,
         };
-        let mut audio = fit_len(
+        let audio = fit_len(
             self.run_generator(backends.generator, &inputs)?,
             window.len(),
         );
-        post::change_rms(window, &mut audio, sr, self.params.rms_mix_rate);
-        if self.params.clean_audio {
-            audio = crate::denoise::spectral_gate(&audio, sr, self.params.clean_strength);
-        }
-        let peak = audio.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let gain = session.gain.target(peak);
-        if gain != 1.0 {
-            for v in audio.iter_mut() {
-                *v *= gain;
-            }
-        }
-        Ok(audio)
+        Ok(window_post(self, session, window, audio))
     }
+}
+
+/// Window-local post chain: RMS mix against the input window, optional
+/// denoise, then the session's smoothed peak-normalisation gain.
+fn window_post(
+    pipe: &OfflinePipeline,
+    session: &mut Session,
+    window: &[f32],
+    mut audio: Vec<f32>,
+) -> Vec<f32> {
+    let sr = pipe.meta.sample_rate;
+    post::change_rms(window, &mut audio, sr, pipe.params.rms_mix_rate);
+    if pipe.params.clean_audio {
+        audio = crate::denoise::spectral_gate(&audio, sr, pipe.params.clean_strength);
+    }
+    let peak = audio.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let gain = session.gain.target(peak);
+    if gain != 1.0 {
+        for v in audio.iter_mut() {
+            *v *= gain;
+        }
+    }
+    audio
 }

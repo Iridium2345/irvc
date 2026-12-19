@@ -47,6 +47,8 @@ fn run(p: &Params, input: &[f32]) -> Result<(Vec<f32>, usize, u64, usize)> {
         sample_rate: p.sample_rate,
         window_ms: p.rt_window_ms,
         hop_ms: p.rt_hop_ms,
+        right_ctx_ms: p.rt_right_ctx_ms,
+        front_pad_ms: p.rt_front_pad_ms,
         block_ms: p.rt_block_ms,
         min_hop_ms: 0,
         max_hop_ms: 0,
@@ -86,6 +88,7 @@ fn incremental_front_reuses_rows_and_matches_full_window() -> Result<()> {
     let input = &input[..take];
 
     p.rt_front_ctx_ms = 0;
+    p.rt_front_pad_ms = 0;
     let (full, _, _, _) = run(&p, input)?;
     p.rt_front_ctx_ms = 100;
     let (inc, rows, builds, hops) = run(&p, input)?;

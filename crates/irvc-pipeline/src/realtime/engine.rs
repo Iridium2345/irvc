@@ -7,6 +7,7 @@ use irvc_core::Result;
 
 use super::ring::SampleRing;
 use super::state::HopCtrl;
+use super::stats::Stats;
 use super::vad::Vad;
 
 /// Engine geometry and gate settings (all lengths in ms / samples).
@@ -15,6 +16,8 @@ pub struct EngineConfig {
     pub sample_rate: u32,
     pub window_ms: u32,
     pub hop_ms: u32,
+    pub right_ctx_ms: u32,
+    pub front_pad_ms: u32,
     pub block_ms: u32,
     pub min_hop_ms: u32,
     pub max_hop_ms: u32,
@@ -39,52 +42,47 @@ impl EngineConfig {
     pub fn block_samples(&self) -> usize {
         ms_to_samples(self.block_ms, self.sample_rate)
     }
+
+    /// Chunk right-context length in samples.
+    pub fn right_ctx_samples(&self) -> usize {
+        ms_len(self.right_ctx_ms, self.sample_rate)
+    }
+
+    /// Extra front context on each side of the window, in samples.
+    pub fn front_pad_samples(&self) -> usize {
+        ms_len(self.front_pad_ms, self.sample_rate)
+    }
+
+    /// Analysis span length: window plus `front_pad_ms` on each side.
+    pub fn span_samples(&self) -> usize {
+        self.window_samples() + 2 * self.front_pad_samples()
+    }
+
+    /// Latency P95 gate: 90% of the window length.
+    pub fn latency_budget_ms(&self) -> f64 {
+        self.window_ms as f64 * 0.9
+    }
+}
+
+fn ms_len(ms: u32, sr: u32) -> usize {
+    (ms as u64 * sr as u64 / 1000) as usize
 }
 
 fn ms_to_samples(ms: u32, sr: u32) -> usize {
     ((ms as u64 * sr as u64) / 1000).max(1) as usize
 }
 
-/// Latency/backlog statistics of a run.
-#[derive(Debug, Clone, Default)]
-pub struct Stats {
-    pub hops: u64,
-    pub latencies_ms: Vec<f64>,
-    pub max_backlog_ms: f64,
-    pub hop_wall_ms: Vec<f64>,
-}
-
-impl Stats {
-    /// 95th percentile of emitted-chunk latencies (ms).
-    pub fn p95_latency_ms(&self) -> f64 {
-        percentile(&self.latencies_ms, 0.95)
-    }
-
-    /// 95th percentile of hop wall times (ms).
-    pub fn p95_hop_ms(&self) -> f64 {
-        percentile(&self.hop_wall_ms, 0.95)
-    }
-}
-
-fn percentile(xs: &[f64], p: f64) -> f64 {
-    if xs.is_empty() {
-        return 0.0;
-    }
-    let mut v = xs.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = ((v.len() as f64 * p).ceil() as usize).saturating_sub(1);
-    v[idx.min(v.len() - 1)]
-}
-
 /// Sliding-window streaming engine over an injected window function.
 ///
-/// `window_fn` receives one full window (`window_samples`) and returns the
-/// window-length output; the engine emits only the middle hop segment
-/// (overlap-save), crossfades its first `F` samples with the previous window's
-/// tail, and advances the ring by the hop.
+/// `window_fn` receives the analysis span (`front_pad_ms` of history, the
+/// `window_samples` window, and `front_pad_ms` of lookahead) and returns the
+/// window-length output; the engine emits only `ctx..ctx+hop` (overlap-save,
+/// `ctx = window - hop - right_ctx`), crossfades its first `F` samples with the
+/// previous window's tail, and advances the ring by the hop.
 pub struct StreamEngine<F: FnMut(&[f32]) -> Result<Vec<f32>>> {
     cfg: EngineConfig,
     ring: SampleRing,
+    history: Vec<f32>,
     window_fn: F,
     vad: Option<Vad>,
     prev_tail: Vec<f32>,
@@ -99,6 +97,7 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
         Self {
             cfg,
             ring: SampleRing::new(),
+            history: Vec::new(),
             window_fn,
             vad,
             prev_tail: Vec::new(),
@@ -120,8 +119,9 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
             v.update(block);
         }
         let w = self.cfg.window_samples();
+        let need = w + self.cfg.front_pad_samples();
         let backlog_ms =
-            self.ring.len().saturating_sub(w) as f64 * 1000.0 / self.cfg.sample_rate as f64;
+            self.ring.len().saturating_sub(need) as f64 * 1000.0 / self.cfg.sample_rate as f64;
         if backlog_ms > self.stats.max_backlog_ms {
             self.stats.max_backlog_ms = backlog_ms;
         }
@@ -132,7 +132,7 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
             );
         }
         let mut out = Vec::new();
-        while self.ring.len() >= w {
+        while self.ring.len() >= need {
             let chunk = self.process_hop(w)?;
             out.extend_from_slice(&chunk);
             self.stats.hops += 1;
@@ -145,14 +145,48 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
         h.min(self.cfg.window_samples()).max(1)
     }
 
+    /// Analysis span: front pad of history, the window, and front pad of
+    /// lookahead from the ring. Missing history at stream start is zeros.
+    fn window_span(&self, w: usize, pad: usize) -> Vec<f32> {
+        if pad == 0 {
+            return self.ring.window(w).to_vec();
+        }
+        let mut span = Vec::with_capacity(w + 2 * pad);
+        let missing = pad.saturating_sub(self.history.len());
+        span.resize(missing, 0.0);
+        let start = self.history.len().saturating_sub(pad);
+        span.extend_from_slice(&self.history[start..]);
+        span.extend_from_slice(self.ring.window(w + pad));
+        span
+    }
+
+    /// Keep the samples dropped by the hop as the next window's history.
+    fn remember_history(&mut self, hop: usize) {
+        let pad = self.cfg.front_pad_samples();
+        if pad == 0 {
+            return;
+        }
+        self.history.extend_from_slice(self.ring.window(hop));
+        let excess = self.history.len().saturating_sub(pad);
+        if excess > 0 {
+            self.history.drain(..excess);
+        }
+    }
+
     fn process_hop(&mut self, w: usize) -> Result<Vec<f32>> {
         let hop = self.hop_samples();
-        let ctx = (w - hop) / 2;
+        let right = self.cfg.right_ctx_samples();
+        let ctx = w.checked_sub(hop + right).ok_or_else(|| {
+            irvc_core::Error::params(format!(
+                "hop {hop} + right context {right} exceeds window {w}"
+            ))
+        })?;
+        let pad = self.cfg.front_pad_samples();
         let voiced = self.vad.as_ref().is_none_or(|v| v.voiced());
         let t0 = Instant::now();
         let y = if voiced {
-            let win = self.ring.window(w).to_vec();
-            (self.window_fn)(&win)?
+            let span = self.window_span(w, pad);
+            (self.window_fn)(&span)?
         } else {
             vec![0.0; w]
         };
@@ -178,6 +212,7 @@ impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
                 .latencies_ms
                 .push(t_in.elapsed().as_secs_f64() * 1000.0);
         }
+        self.remember_history(hop);
         self.ring.discard(hop);
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.stats.hop_wall_ms.push(wall_ms);

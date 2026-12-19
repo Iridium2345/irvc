@@ -59,6 +59,23 @@ fn validate_rt_window(p: &Params) -> Result<()> {
     if p.rt_block_ms == 0 {
         return Err(Error::params("rt_block_ms must be > 0"));
     }
+    if !p.rt_right_ctx_ms.is_multiple_of(10) {
+        return Err(Error::params(format!(
+            "rt_right_ctx_ms {} must be a multiple of 10",
+            p.rt_right_ctx_ms
+        )));
+    }
+    let max_hop = if p.rt_max_hop_ms > 0 {
+        p.rt_max_hop_ms
+    } else {
+        p.rt_hop_ms
+    };
+    if max_hop as u64 + p.rt_right_ctx_ms as u64 >= p.rt_window_ms as u64 {
+        return Err(Error::params(format!(
+            "rt_hop_ms {} + rt_right_ctx_ms {} must be < rt_window_ms {}",
+            max_hop, p.rt_right_ctx_ms, p.rt_window_ms
+        )));
+    }
     if p.rt_min_hop_ms > 0 || p.rt_max_hop_ms > 0 {
         if p.rt_min_hop_ms == 0 || p.rt_min_hop_ms > p.rt_max_hop_ms {
             return Err(Error::params(format!(
@@ -77,6 +94,20 @@ fn validate_rt_window(p: &Params) -> Result<()> {
 }
 
 fn validate_rt_front(p: &Params) -> Result<()> {
+    if p.rt_front_pad_ms > 0 {
+        if p.rt_front_ctx_ms > 0 {
+            return Err(Error::params(
+                "rt_front_pad_ms cannot be combined with rt_front_ctx_ms",
+            ));
+        }
+        let mult = p.rt_window_ms.is_multiple_of(10) && p.rt_hop_ms.is_multiple_of(10);
+        if p.rt_front_pad_ms < 20 || !p.rt_front_pad_ms.is_multiple_of(10) || !mult {
+            return Err(Error::params(format!(
+                "rt_front_pad_ms {} must be >= 20, multiples of 10 with window {} hop {}",
+                p.rt_front_pad_ms, p.rt_window_ms, p.rt_hop_ms
+            )));
+        }
+    }
     if p.rt_front_ctx_ms == 0 {
         return Ok(());
     }

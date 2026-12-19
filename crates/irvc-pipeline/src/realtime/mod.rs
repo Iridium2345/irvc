@@ -7,5 +7,6 @@ pub mod mock;
 pub mod net;
 pub mod ring;
 pub mod state;
+pub mod stats;
 pub mod stream_fx;
 pub mod vad;

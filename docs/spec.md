@@ -62,16 +62,17 @@
 
 - **范围**：持续运行的实时变声引擎；与采集/播放解耦，用**双向 TCP 帧流**传音频（对端可以是 mock 服务、真实采集或合成客户端）。本轮不做音频设备 I/O。
 - **帧协议**：一条 TCP 连接双向传帧。每帧头（小端）：magic `IRVC`（4B）、版本 u16、流 id u32、序号 u32、采样率 u32、样本数 u16、保留 u16，后跟 PCM16 单声道样本（`nsamples` × 2B）。入站块按固定块长（`rt_block_ms`，默认 50 ms）推送；服务端按序回推同长度的输出块。服务端检测到丢块/乱序/对端半关闭时显式报错（不静默）。
-- **滑动窗 + 重叠保存**：输入进环形缓冲；每跳取一个窗口（`rt_window_ms`，可配），窗口前段为上下文、后段为本跳；只输出窗口**中部**（步长 `rt_hop_ms`，可配），重叠区不输出；窗长与步长均可由配置调整（`rt_window_ms`、`rt_hop_ms`，且 `hop_ms ≤ window_ms`）。步长可在 `[rt_min_hop_ms, rt_max_hop_ms]` 内动态调整（按实测每跳墙钟与延迟余量），默认不启用动态（固定 `rt_hop_ms`）。
-- **跨窗口状态**（会话级，跨 hop 保留）：`NumpyRng` 一次会话一个实例、跨 hop 连续抽样（不得每 hop 重置种子）；VAD 状态机（能量+零交叉，双阈值滞回）；`post_process` 每个子效果各自状态（reverb 梳状/全通延迟线、delay 延迟线与反馈、limiter/compressor 包络）逐块连续处理；峰值归一化增益与动态步长用 EMA/滞回逐跳平滑。窗口内重算（窗口自带 `(W-H)/2` 上下文，边界不输出）：ContentVec/RMVPE 特征、索引检索、protect、pitch 量化、`filter_radius` 中值滤波、`rms_mix_rate`、`proposed_pitch`、`clean_audio`、`highpass`、重采样。
-- **平滑**：重叠保存（每跳只输出窗口中部）；相邻跳输出块边界进行线性交叉淡化（取前一窗尾段与当前窗头段在重叠处的加权混合）；参数类（步长、VAD 判定、归一化增益）用滞回/EMA，避免逐跳抖动。
-- **生命周期**：预热（模型加载/首次 Vulkan 管线构建/线程池）在接连接前完成；持续运行直到停止信号；收到停止后处理完在途 hop 并推完剩余出站块；错误显式上抛。
+- **滑动窗 + 重叠保存**：输入进环形缓冲；每跳取一个窗口（`rt_window_ms`，可配），窗口含左上下文与右上下文；输出块为窗口内的 `[W−H−R, W−R)`（`rt_hop_ms` 步长 H、`rt_right_ctx_ms` 右侧上下文 R，默认 50 ms；要求 `hop_ms + right_ctx_ms < window_ms` 且均为 10 ms 倍数），重叠区不输出；窗长、步长、右侧上下文均可由配置调整。步长可在 `[rt_min_hop_ms, rt_max_hop_ms]` 内动态调整（按实测每跳墙钟与延迟余量），默认不启用动态（固定 `rt_hop_ms`）。
+- **前端附加上下文**（`rt_front_pad_ms`，默认 200 ms；0 或 ≥20 的 10 ms 倍数）：ContentVec/RMVPE 在窗口两侧各扩展 `rt_front_pad_ms` 的前端 span 上运行（左侧取历史样本，右侧为向前等待的 lookahead 样本），只有窗口本身的帧进入索引/生成器；无附加时前端 span 等于窗口（纯历史上下文对质量无增益，需两侧扩展）。与 `rt_front_ctx_ms` 互斥。
+- **跨窗口状态**（会话级，跨 hop 保留）：`NumpyRng` 一次会话一个实例、跨 hop 连续抽样（不得每 hop 重置种子）；VAD 状态机（能量+零交叉，双阈值滞回）；`post_process` 每个子效果各自状态（reverb 梳状/全通延迟线、delay 延迟线与反馈、limiter/compressor 包络）逐块连续处理；峰值归一化增益与动态步长用 EMA/滞回逐跳平滑。窗口内重算：ContentVec/RMVPE 特征（以上述前端 span 为输入）、索引检索、protect、pitch 量化、`filter_radius` 中值滤波、`rms_mix_rate`、`proposed_pitch`、`clean_audio`、`highpass`、重采样。
+- **平滑**：重叠保存（每跳只输出窗口的 `[W−H−R, W−R)`）；相邻跳输出块边界进行线性交叉淡化（取前一窗尾段与当前窗头段在重叠处的加权混合，长度 `F = min(C, H, R)`）；参数类（步长、VAD 判定、归一化增益）用滞回/EMA，避免逐跳抖动。
+- **生命周期**：预热（模型加载/首次 Vulkan 管线构建/线程池，使用独立临时会话）在接连接前完成；持续运行直到停止信号；收到停止后处理完在途 hop 并推完剩余出站块；错误显式上抛。
 - **门禁（用户明确的最重要指标）**：
-  - **长时压测**：持续推流 1 小时（`--ignored` 长档；短档 2 min 常规回归），mock 客户端按实时速度推送。统计 **P95 端到端延迟**（入站时间戳 → 对应出站块发送）与 **分块堆积量**（环形缓冲内待处理样本/块数）；**堆积超过 3 s 音频（10 个 300 ms 分片）时直接 panic**（门禁不通过）。
-  - 延迟 P95 ≤ 500 ms；稳定运行无丢块/乱序；错误显式返回。
-  - **实时音质**：同一输入（`../real-test.wav`，重采样到 `sample_rate`）下，流式输出对齐段相对离线 `convert` 输出：包络（20 ms RMS 帧）Pearson `≥ 0.80`、F0（自相关，voiced 帧）对数相关 `≥ 0.50`、F0 中位相对误差 `≤ 0.02`、voiced 帧 `≥ 100`（`realtime_quality.rs`）。实测默认 300/100：`env_r=0.8718`、`f0_r=0.5704`、`f0_med_rel_err=0.0077`、`voiced=354`。
-  - 三组标准配置（每跳实测）：300 ms 窗 / 100 ms 步、400 ms 窗 / 200 ms 步、500 ms 窗 / 250 ms 步。
-  - **前端增量复用**（`rt_front_ctx_ms`，默认 0 = 整窗重算）：>0 时每跳仅对窗口尾部 `rt_front_ctx_ms + rt_hop_ms` span 跑 ContentVec/RMVPE，尾部 hop 帧滚动追加进窗口帧缓冲；实测收益 ~1–4%（前端成本由每节点固定开销主导）且包络相关从 0.8718 降到 0.8327，故默认关闭、可选开启。
+  - **长时压测**：持续推流 1 小时（`--ignored` 长档；短档 2 min 常规回归），mock 客户端按实时速度推送。统计 **P95 端到端延迟**（入站时间戳 → 对应出站块发送）与 **分块堆积量**（环形缓冲内待处理样本/块数）；**堆积超过 3 s 音频（10 个 300 ms 分片，`rt_backlog_limit_ms`）时直接 panic**（门禁不通过）。
+  - **延迟 P95 ≤ 0.9 × `rt_window_ms`**（窗长百分比门禁，如 500 ms 窗 → 450 ms、1200 ms 窗 → 1080 ms）；稳定运行无丢块/乱序；错误显式返回。
+  - **实时音质**：同一输入（`../real-test.wav`，重采样到 `sample_rate`）下，流式输出对齐段相对离线 `convert` 输出：包络（20 ms RMS 帧）Pearson `≥ 0.90`、F0（自相关，voiced 帧）对数相关 `≥ 0.65`、F0 中位相对误差 `≤ 0.02`、voiced 帧 `≥ 100`（`realtime_quality.rs`）。实测默认配置（1200/400、右上下文 50、前端附加 200）：`env_r=0.9273`、`f0_r=0.7402`、`f0_med_rel_err=0.0058`、`voiced=378`（三次一致）。
+  - 默认实时配置：1200 ms 窗 / 400 ms 步 / 右侧上下文 50 ms / 前端附加 200 ms；其它窗步配置可由 `rt_*` 调整（实测 500/250 右 50 前端附加 0：`env_r=0.8883`、`f0_r=0.6136`；300/100 右 100：`env_r=0.8718`、`f0_r=0.5704`）。
+  - **前端增量复用**（`rt_front_ctx_ms`，默认 0 = 整窗重算，与 `rt_front_pad_ms > 0` 互斥）：>0 时每跳仅对窗口尾部 `rt_front_ctx_ms + rt_hop_ms` span 跑 ContentVec/RMVPE，尾部 hop 帧滚动追加进窗口帧缓冲；实测收益 ~1–4%（前端成本由每节点固定开销主导）且包络相关从 0.8718 降到 0.8327（300/100 口径），故默认关闭、可选开启。
 
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `irvc-v2.toml`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
@@ -130,7 +131,7 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `resample_sr = 0`（0 沿用 `sample_rate`；>0 且 ≥16000 时重采样输出）
   - `export_format = "WAV"`（WAV/MP3/FLAC）
   - `sid = 0`（多说话人 id；单人模型接受但无影响）
-  - 实时（里程碑 2）：`rt_window_ms = 300`、`rt_hop_ms = 100`（窗长与步长，`hop_ms ≤ window_ms`）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = false`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
+  - 实时（里程碑 2）：`rt_window_ms = 1200`、`rt_hop_ms = 400`（窗长与步长；`hop_ms + right_ctx_ms < window_ms`）、`rt_right_ctx_ms = 50`（输出块右侧上下文；10 ms 倍数）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`，与 `rt_front_pad_ms` 互斥）、`rt_front_pad_ms = 200`（前端两侧附加上下文；0 或 ≥20 的 10 ms 倍数）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = false`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
 - 非法值（越界、错类型、未知键）显式报错，不静默回退。
 
 ### 库接口（概念；具体签名在设计定）

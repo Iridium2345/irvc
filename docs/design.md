@@ -264,24 +264,25 @@ TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_stre
 ### 流程
 
 1. **帧协议**（`realtime/frame.rs`）：头 22 字节小端：`IRVC`（4）+ 版本 u16=1 + 流 id u32 + 序号 u32 + 采样率 u32 + nsamples u16 + 保留 u16=0；后接 `nsamples` 个 PCM16LE 单声道样本（`i16/32768`）。`write_frame/read_frame` 走 `Read/Write`；magic/版本/截断/上限（nsamples ≤ 65535）错显式报错。
-2. **环形缓冲**（`realtime/ring.rs`）：输入样本入 `SampleRing`：`Vec<f32>` 线性缓冲 + 每样本绝对序号 + 每块入站时间戳（`arrival: VecDeque<(u64 end_idx, Instant)>`）。窗口位置 `next_win_start`，每次处理消耗 `hop` 个样本；`backlog_ms = (buffered − window) / sr * 1000`。
-3. **滑动窗调度**（`realtime/engine.rs`）：`StreamEngine::push_block(samples, arrival)` 追加输入；当 `buffered ≥ window_samples` 时循环处理：取 `window = buf[0..W]`；跑一次完整前/后端（`window_hop`）；得到窗口输出 `y[0..W]`；**重叠保存**：取中部 `chunk = y[C..C+H]`（`C=(W−H)/2`）；**交叉淡化**：保留上一窗的尾段 `prev_tail = y_prev[C+H..C+H+F]`（`F=min(C,H)`），当前块头 `F` 个样本与 `prev_tail` 线性混合（权重 `i/F` → `1`）；输出 `chunk`；推进 `next_win_start += H`，丢弃已耗样本。处理失败返回错误。
-4. **延迟**：输出块起点样本序号 `a = next_win_start + C`，查 `arrival` 中覆盖 `a` 的块时间戳 `t_a`；`latency_ms = now − t_a`。汇入 `LatencyHist`（排序取 P95）。
-5. **堆积门禁**：每次处理前算 `backlog_ms`，若 `> rt_backlog_limit_ms` 直接 `panic!("realtime backlog ...")`。`Stats` 记录 `frames`、`p95_latency_ms`、`max_backlog_ms`。
-6. **会话状态**（`realtime/state.rs`）：`Session { rng: NumpyRng, vad: Vad, fx: StreamFx, gain: GainEma, hop: HopCtrl, hop_index }`。`window_hop` 用会话 `rng.randn_f32(192*t_len)` 连续抽样（不再每个 hop 新建 RNG）。
+2. **环形缓冲**（`realtime/ring.rs`）：输入样本入 `SampleRing`：`Vec<f32>` 线性缓冲 + 每样本绝对序号 + 每块入站时间戳（`arrival: VecDeque<(u64 end_idx, Instant)>`）。`backlog_ms = (buffered − (window + front_pad)) / sr * 1000`。
+3. **滑动窗调度**（`realtime/engine.rs`）：`StreamEngine::push_block(samples, arrival)` 追加输入；当 `buffered ≥ window + front_pad` 时循环处理：取分析 span（`front_pad` 历史 + `window` + `front_pad` lookahead；历史由引擎在每次丢弃 hop 样本时保留，流开局不足部分补零），跑一次完整前/后端（`window_hop`）；得到窗口输出 `y[0..W]`；**重叠保存**：取 `chunk = y[C..C+H]`，`C = W − H − R`（`R = rt_right_ctx_ms`）；**交叉淡化**：保留上一窗的尾段 `prev_tail = y_prev[C+H..C+H+F]`（`F = min(C, H, R)`），当前块头 `F` 个样本与 `prev_tail` 线性混合（权重 `i/F` → `1`）；输出 `chunk`；丢弃已耗 `H` 个样本。处理失败返回错误。
+4. **延迟**：输出块起点样本序号 `a = next_win_start + C`，查 `arrival` 中覆盖 `a` 的块时间戳 `t_a`；`latency_ms = now − t_a`。汇入 `Stats`（`realtime/stats.rs`，排序取 P95）；门禁为 `latency_budget_ms() = 0.9 × window_ms`。
+5. **堆积门禁**：每次处理前算 `backlog_ms`，若 `> rt_backlog_limit_ms` 直接 `panic!("realtime backlog ...")`。`Stats` 记录 `hops`、`latencies_ms`、`max_backlog_ms`、`hop_wall_ms`。
+6. **会话状态**（`realtime/state.rs`）：`Session { rng: NumpyRng, fx: StreamFx, gain: GainEma, hop: HopCtrl, hop_index, front: FrontRows, front_builds }`。`window_hop` 用会话 `rng.randn_f32(192*t_len)` 连续抽样（不再每个 hop 新建 RNG）；`serve` 预热使用独立临时 `Session`，不推进正式会话 RNG/前端状态。
 7. **流式后处理**（`realtime/stream_fx.rs`）：每子效果独立状态：`ReverbState`（8 comb/4 allpass 缓冲区+写指针+store）、`DelayState`（延迟线+写指针+反馈）、`LimiterState`/`CompressorState`（包络 `env`）、`gain` 无状态；`StreamFx::process(chunk, sr)` 按 `reverb→limiter→gain→compressor→delay` 顺序；分块处理等价整段 `post_fx::apply`。
 8. **VAD**（`realtime/vad.rs`）：按输入块算能量（RMS）与零交叉率；双阈值滞回：`energy ≥ high` → 语音；`energy ≤ low` → 静音；中间保持；状态跨块。静音时跳推理、直接输出零块（仍推窗/推进）。`rt_vad=false` 默认关。
 9. **动态步长**（`rt_min_hop_ms`/`rt_max_hop_ms` 均 >0 时启用）：`HopCtrl` 维护 EMA 的每跳墙钟 `t_hop`；每 `hop` 后：`t_hop > 0.8*H` → `H` 向 `max` 步进；`t_hop < 0.4*H` 且 `H > min` → `H` 向 `min` 步进；否则保持。默认固定 `rt_hop_ms`。
 10. **TCP 服务**（`realtime/net.rs`）：`serve(listener, engine, opts, timing) -> Result<Stats>`；读帧校验 seq 连续、流 id 一致、采样率=模型采样率（不等显式报错）；调 `engine.push_block`；把输出按 `rt_block_ms` 块长发帧（回推 seq 从 0 递增，流 id 回显）；`--duration-ms` 计时/对端关闭/零长帧结束；结束后发完剩余块。
 11. **mock 对端**（`realtime/mock.rs`）：`run_client(addr, duration, sr, block_ms, ...)` 生成合成语音（扫频正弦/调制），按实时速度推送、并发读回，记录往返；用于测试与压测。
-12. **引擎窗口函数**：`OfflinePipeline::window_hop(window, backends, rng, state) -> Result<Vec<f32>>`：调用 `run_features/run_f0`（`pad_seconds=0`）→ `align_lengths` → `apply_index` → `protect_rows` → 会话 RNG 抽 noise → `run_generator` →（可选 `change_rms` 对照窗口输入）→ 返回窗口输出（长度对齐 `W`）。
+12. **引擎窗口函数**：`OfflinePipeline::window_hop(span, backends, session) -> Result<Vec<f32>>`：`rt_front_pad_ms = 0` 时 span 即窗口（含可选增量复用 `window_front`）；`> 0` 时 `padded_front` 在 span 上跑 `run_features/run_f0`（`pad_seconds=0`），按 `pad_rows = rt_front_pad_ms / 10` 切出 `rt_window_ms / 10` 行窗口帧；然后 `align_lengths` → `apply_index` → `protect_rows` → 会话 RNG 抽 noise → `run_generator` → `window_post`（`change_rms` 对照窗口输入、可选 `clean_audio`、`GainEma`）→ 返回窗口输出（长度对齐 `W`）。增量前端代码在 `pipeline/front_reuse.rs`（与前端附加互斥）。
 
 ### 模块与内部数据
 
 | 路径 | 内容 |
 |---|---|
-| `irvc-pipeline/src/realtime/{mod,frame,ring,engine,vad,state,stream_fx,net,mock}.rs` | 新模块（每文件 ≤250 行） |
-| `irvc-pipeline/src/config/{mod,keys,validate}.rs` | `rt_*` 字段、默认值、TOML 键、校验（`hop≤window`、`min≤max`、block>0、window≥10ms） |
+| `irvc-pipeline/src/realtime/{mod,frame,ring,engine,stats,vad,state,stream_fx,net,mock}.rs` | 新模块（每文件 ≤250 行） |
+| `irvc-pipeline/src/pipeline/{window,front_reuse}.rs` | `window_hop`/`padded_front` 与可选增量前端 |
+| `irvc-pipeline/src/config/{mod,keys,validate}.rs` | `rt_*` 字段、默认值、TOML 键、校验（`hop+right_ctx < window`、`min≤max`、block>0、window≥10ms、`rt_front_pad_ms` 为 0 或 ≥20 的 10 ms 倍数、与 `rt_front_ctx_ms` 互斥） |
 | `irvc-pipeline/src/pipeline/stages.rs` | `draw_rnd_with(&mut NumpyRng, t_len)`；`window_hop` 复用 `run_features/run_f0/run_generator`（`pub(crate)`） |
 | `irvc-cli/src/serve.rs`（新） | `serve` 子命令：参数解析、加载管线与后端、预热、监听、统计打印 |
 | `irvc-cli/src/main.rs` | 注册 `serve` 子命令、USAGE |
@@ -298,7 +299,7 @@ TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_stre
 | 规格条款 | 测试 |
 |---|---|
 | 帧编解码/错误 | `irvc-pipeline/tests/realtime_frame.rs` |
-| 重叠保存/交叉淡化/延迟与堆积计算 | `irvc-pipeline/tests/realtime_engine.rs`（注入窗口函数） |
+| 重叠保存/交叉淡化/延迟与堆积计算 | `irvc-pipeline/tests/realtime_engine.rs`（注入窗口函数：右上下文定位、前端附加 span/历史、90% 窗长预算） |
 | VAD 滞回状态机 | `irvc-pipeline/tests/realtime_vad.rs` |
 | 流式 post_fx 分块==整段 | `irvc-pipeline/tests/realtime_fx.rs` |
 | RNG 连续（不重置前缀） | `irvc-pipeline/tests/realtime_rng.rs` |

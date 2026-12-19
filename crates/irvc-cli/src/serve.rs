@@ -65,6 +65,8 @@ fn engine_config(params: &Params) -> EngineConfig {
         sample_rate: params.sample_rate,
         window_ms: params.rt_window_ms,
         hop_ms: params.rt_hop_ms,
+        right_ctx_ms: params.rt_right_ctx_ms,
+        front_pad_ms: params.rt_front_pad_ms,
         block_ms: params.rt_block_ms,
         min_hop_ms: params.rt_min_hop_ms,
         max_hop_ms: params.rt_max_hop_ms,
@@ -184,9 +186,11 @@ pub(crate) fn run_serve(args: &[String]) -> Result<i32> {
     let cpu = CpuBackend;
     let vk = bind::open_vk(choice)?;
     let backends = bind::stage_backends(choice, &cpu, &vk);
+    let mut warm_session = Session::new(&params)?;
+    let warm = vec![0.0f32; cfg.span_samples()];
+    let _ = pipe.window_hop(&warm, &backends, &mut warm_session)?;
     let mut session = Session::new(&params)?;
     let mut fx = StreamFx::new(&params.post, params.sample_rate);
-    let _ = pipe.window_hop(&vec![0.0f32; cfg.window_samples()], &backends, &mut session)?;
     let mut engine =
         StreamEngine::new(cfg, |w: &[f32]| pipe.window_hop(w, &backends, &mut session));
     let listener =
