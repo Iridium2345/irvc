@@ -17,8 +17,8 @@ fn cfg(sample_rate: u32, window_ms: u32, hop_ms: u32) -> EngineConfig {
         max_hop_ms: 0,
         backlog_limit_ms: 3000.0,
         vad: false,
-        vad_low: 0.01,
-        vad_high: 0.03,
+        vad_low: 2.0,
+        vad_high: 4.0,
     }
 }
 
@@ -184,12 +184,17 @@ fn vad_silence_skips_window_function_and_emits_zeros() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(out.iter().all(|v| *v == 0.0));
     assert_eq!(out.len(), 200, "4 blocks => 2 hops of zeros");
-    // Voiced sine blocks: window function called.
-    let loud: Vec<f32> = (0..100)
-        .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 100.0 * i as f32 / 1000.0).sin())
-        .collect();
-    for _ in 0..3 {
-        let _ = eng.push_block(&loud, Instant::now()).expect("push");
+    // Speech-like blocks (modulated tone): the noise-floor gate opens and the
+    // window function is called.
+    let tone = |amp: f32| -> Vec<f32> {
+        (0..100)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * 100.0 * i as f32 / 1000.0).sin())
+            .collect()
+    };
+    for _ in 0..6 {
+        for amp in [0.5f32, 0.5, 0.02, 0.5] {
+            let _ = eng.push_block(&tone(amp), Instant::now()).expect("push");
+        }
     }
     assert!(calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }

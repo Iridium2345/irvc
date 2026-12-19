@@ -66,7 +66,7 @@
 - **帧协议**：一条 TCP 连接双向传帧。每帧头（小端）：magic `IRVC`（4B）、版本 u16、流 id u32、序号 u32、采样率 u32、样本数 u16、保留 u16，后跟 PCM16 单声道样本（`nsamples` × 2B）。入站块按固定块长（`rt_block_ms`，默认 50 ms）推送；服务端按序回推同长度的输出块。服务端检测到丢块/乱序/对端半关闭时显式报错（不静默）。
 - **滑动窗 + 重叠保存**：输入进环形缓冲；每跳取一个窗口（`rt_window_ms`，可配），窗口含左上下文与右上下文；输出块为窗口内的 `[W−H−R, W−R)`（`rt_hop_ms` 步长 H、`rt_right_ctx_ms` 右侧上下文 R，默认 50 ms；要求 `hop_ms + right_ctx_ms < window_ms` 且均为 10 ms 倍数），重叠区不输出；窗长、步长、右侧上下文均可由配置调整。步长可在 `[rt_min_hop_ms, rt_max_hop_ms]` 内动态调整（按实测每跳墙钟与延迟余量），默认不启用动态（固定 `rt_hop_ms`）。
 - **前端附加上下文**（`rt_front_pad_ms`，默认 200 ms；0 或 ≥20 的 10 ms 倍数）：ContentVec/RMVPE 在窗口两侧各扩展 `rt_front_pad_ms` 的前端 span 上运行（左侧取历史样本，右侧为向前等待的 lookahead 样本），只有窗口本身的帧进入索引/生成器；无附加时前端 span 等于窗口（纯历史上下文对质量无增益，需两侧扩展）。与 `rt_front_ctx_ms` 互斥。
-- **跨窗口状态**（会话级，跨 hop 保留）：`NumpyRng` 一次会话一个实例、跨 hop 连续抽样（不得每 hop 重置种子）；VAD 状态机（能量+零交叉，双阈值滞回）；`post_process` 每个子效果各自状态（reverb 梳状/全通延迟线、delay 延迟线与反馈、limiter/compressor 包络）逐块连续处理；峰值归一化增益与动态步长用 EMA/滞回逐跳平滑；`formant_smooth` 的 EMA 状态跨窗携带（重叠行沿用上一窗的平滑值，新行从上一窗末行继续）；`proposed_pitch` 的半音偏移用会话累积的 F0 插值中位数（与离线同一估计器，滞回避免逐跳翻转）；`clean_audio` 的逐 bin 噪声底跨窗携带（新窗底噪以权重 0.2 混入）。窗口内重算：ContentVec/RMVPE 特征（以上述前端 span 为输入）、索引检索、protect、pitch 量化、`filter_radius` 中值滤波、`f0_repair`、`f0_autotune`、`rms_mix_rate`、`highpass`、重采样。
+- **跨窗口状态**（会话级，跨 hop 保留）：`NumpyRng` 一次会话一个实例、跨 hop 连续抽样（不得每 hop 重置种子）；VAD（相对噪声底的能量门控：门限是最近 10 s 非静音块 RMS 最小值的倍数，块级双阈值滞回 + 最近 1.2 s 窗口内语音块占比滞回，对输入增益不变）；`post_process` 每个子效果各自状态（reverb 梳状/全通延迟线、delay 延迟线与反馈、limiter/compressor 包络）逐块连续处理；峰值归一化增益与动态步长用 EMA/滞回逐跳平滑；`formant_smooth` 的 EMA 状态跨窗携带（重叠行沿用上一窗的平滑值，新行从上一窗末行继续）；`proposed_pitch` 的半音偏移用会话累积的 F0 插值中位数（与离线同一估计器，滞回避免逐跳翻转）；`clean_audio` 的逐 bin 噪声底跨窗携带（新窗底噪以权重 0.2 混入）。窗口内重算：ContentVec/RMVPE 特征（以上述前端 span 为输入）、索引检索、protect、pitch 量化、`filter_radius` 中值滤波、`f0_repair`、`f0_autotune`、`rms_mix_rate`、`highpass`、重采样。
 - **平滑**：重叠保存（每跳只输出窗口的 `[W−H−R, W−R)`）；相邻跳输出块边界进行线性交叉淡化（取前一窗尾段与当前窗头段在重叠处的加权混合，长度 `F = min(C, H, R)`）；参数类（步长、VAD 判定、归一化增益）用滞回/EMA，避免逐跳抖动。
 - **生命周期**：预热（模型加载/首次 Vulkan 管线构建/线程池，使用独立临时会话）在接连接前完成；持续运行直到停止信号；收到停止后处理完在途 hop 并推完剩余出站块；错误显式上抛。
 - **门禁（用户明确的最重要指标）**：
@@ -103,7 +103,7 @@
 irvc-v2 serve [--config <toml>] [--listen <addr:port>] [--backend cpu|vulkan|hybrid|auto]
               [--once] [--duration-ms <n>] [--model-dir <d>] [--share-dir <d>]
 ```
-实时 TCP 帧流服务：监听 `--listen`（默认 `127.0.0.1:17600`），接受一条客户端连接，持续推理并回推输出帧，直到对端关闭或收到停止信号（`--duration-ms` 限定时长，`--once` 处理一条连接后退出）。预加载与预热在监听前完成。参数从 `--config`（默认 `irvc-v2.toml`）读取，窗长/步长等 `rt_*` 键可配。启动时打印 `listening <addr>`、结束时打印 `ok: frames=<n> p95_latency_ms=<f> max_backlog_ms=<f>`。
+实时 TCP 帧流服务：监听 `--listen`（默认 `127.0.0.1:17600`），接受一条客户端连接，持续推理并回推输出帧，直到对端关闭或收到停止信号（`--duration-ms` 限定时长，`--once` 处理一条连接后退出；默认常驻，客户端断开后回到等待下一连接）。每条连接使用全新会话状态（不继承上一连接的 RNG/formant/降噪底/增益/效果状态）。预加载与预热在监听前完成。参数从 `--config`（默认 `irvc-v2.toml`）读取，窗长/步长等 `rt_*` 键可配。启动时打印 `listening <addr>`，每个连接前打印 `waiting for client on <addr>`，断开时打印 `client disconnected: frames_in=<n> frames_out=<n> p95_latency_ms=<f> max_backlog_ms=<f>`，结束时打印 `ok: frames=<n> p95_latency_ms=<f> max_backlog_ms=<f>`。
 
 ```
 irvc-v2 convert --input <wav> --output <wav>
@@ -149,8 +149,8 @@ irvc-v2 bench [--model-dir <dir>] [--share-dir <dir>] [--config <toml>]
   - `resample_sr = 0`（0 沿用 `sample_rate`；>0 且 ≥16000 时重采样输出）
   - `export_format = "WAV"`（WAV/MP3/FLAC）
   - `sid = 0`（多说话人 id；单人模型接受但无影响）
-  - 实时（里程碑 2）：`rt_window_ms = 1200`、`rt_hop_ms = 400`（窗长与步长；`hop_ms + right_ctx_ms < window_ms`）、`rt_right_ctx_ms = 50`（输出块右侧上下文；10 ms 倍数）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`，与 `rt_front_pad_ms` 互斥）、`rt_front_pad_ms = 200`（前端两侧附加上下文；0 或 ≥20 的 10 ms 倍数）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = true`、`rt_vad_threshold_low = 0.01`、`rt_vad_threshold_high = 0.03`（默认开启 VAD 门控：未判为语音的跳输出零、不进生成器）、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
-  - 客户端（`irvc-v2-client` 与 `serve` 共用此文件）：`client_server = "127.0.0.1:17600"`（服务端地址）、`client_capture = "@DEFAULT_SOURCE@"`（空串 = 用默认源；PulseAudio source 名）、`client_playback = "@DEFAULT_SINK@"`（空串 = 用默认 sink；虚拟声卡 sink 名）、`client_dev_rate = 48000`（>0，设备采样率）、`client_dev_block_ms = 20`（>0，设备读写块长）、`client_input_wav = ""`（非空 = WAV 文件模式输入）、`client_output_wav = ""`（非空 = 写 WAV 而不是播放）、`client_duration_ms = 0`（0 = 不限）、`client_stream_id = 1`；模型采样率与发送块长复用同一文件的 `sample_rate` 与 `rt_block_ms`（保证与 `serve` 一致）。
+  - 实时（里程碑 2）：`rt_window_ms = 1200`、`rt_hop_ms = 400`（窗长与步长；`hop_ms + right_ctx_ms < window_ms`）、`rt_right_ctx_ms = 50`（输出块右侧上下文；10 ms 倍数）、`rt_front_ctx_ms = 0`（前端增量复用的上下文长度；0 = 每跳整窗重算；>0 时须 `≤ rt_window_ms − rt_hop_ms`，与 `rt_front_pad_ms` 互斥）、`rt_front_pad_ms = 200`（前端两侧附加上下文；0 或 ≥20 的 10 ms 倍数）、`rt_block_ms = 50`（入站/出站块长）、`rt_min_hop_ms = 0`、`rt_max_hop_ms = 0`（动态步长范围；0 表示固定步长）、`rt_vad = true`、`rt_vad_threshold_low = 2.0`、`rt_vad_threshold_high = 4.0`（默认开启 VAD 门控：门限是最近 10 s 非静音块 RMS 最小值的倍数，须满足 `low > 1`；块级双阈值滞回，零交叉率 > 0.5 判非语音；最近 1.2 s 窗口内语音块占比 ≥ 0.25 开门、< 0.10 关门；未判为语音的跳输出零、不进生成器；对输入增益不变）、`rt_backlog_limit_ms = 3000`（堆积门禁）、`rt_listen = "127.0.0.1:17600"`
+  - 客户端（`irvc-v2-client` 与 `serve` 共用此文件）：`client_server = "127.0.0.1:17600"`（服务端地址）、`client_capture = "@DEFAULT_SOURCE@"`（空串 = 用默认源；PulseAudio source 名）、`client_playback = "@DEFAULT_SINK@"`（空串 = 用默认 sink；虚拟声卡 sink 名）、`client_dev_rate = 48000`（>0，设备采样率）、`client_dev_block_ms = 20`（>0，设备读写块长）、`client_input_wav = ""`（非空 = WAV 文件模式输入）、`client_output_wav = ""`（非空 = 写 WAV 而不是播放）、`client_duration_ms = 0`（0 = 不限）、`client_stream_id = 1`、`client_input_gain = 1.0`（>0 且有限，采集样本在发送前的线性增益）；模型采样率与发送块长复用同一文件的 `sample_rate` 与 `rt_block_ms`（保证与 `serve` 一致）。
 - 非法值（越界、错类型、未知键）显式报错，不静默回退。
 
 ### 库接口（概念；具体签名在设计定）

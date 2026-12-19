@@ -29,7 +29,9 @@ pub struct MockStats {
     pub max_send_lag_ms: f64,
 }
 
-/// Speech-like synthetic block: two sines with a slow frequency sweep.
+/// Speech-like synthetic block: two sines with a slow frequency sweep and a
+/// syllable-rate (4 Hz) amplitude envelope so the noise-floor VAD sees
+/// speech-like modulation rather than a steady tone.
 fn synth(start: u64, len: usize, sr: u32) -> Vec<f32> {
     let mut out = Vec::with_capacity(len);
     let sr = sr as f64;
@@ -38,7 +40,8 @@ fn synth(start: u64, len: usize, sr: u32) -> Vec<f32> {
         let t = n / sr;
         let f = 180.0 + 40.0 * (t * 0.7).sin();
         let phase = 2.0 * std::f64::consts::PI * f * t;
-        let v = 0.22 * phase.sin() + 0.06 * (2.0 * phase).sin();
+        let env = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * 4.0 * t).sin();
+        let v = env * (0.22 * phase.sin() + 0.06 * (2.0 * phase).sin());
         out.push(v as f32);
     }
     out

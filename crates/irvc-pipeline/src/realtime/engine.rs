@@ -93,7 +93,9 @@ pub struct StreamEngine<F: FnMut(&[f32]) -> Result<Vec<f32>>> {
 impl<F: FnMut(&[f32]) -> Result<Vec<f32>>> StreamEngine<F> {
     /// New engine over `cfg` with the given window inference function.
     pub fn new(cfg: EngineConfig, window_fn: F) -> Self {
-        let vad = cfg.vad.then(|| Vad::new(cfg.vad_low, cfg.vad_high));
+        let vad = cfg
+            .vad
+            .then(|| Vad::new(cfg.vad_low, cfg.vad_high, cfg.block_ms));
         Self {
             cfg,
             ring: SampleRing::new(),

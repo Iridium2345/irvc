@@ -71,6 +71,24 @@ fn recv_loop_returns_frames_and_stops_on_eof() {
 }
 
 #[test]
+fn connect_retries_until_server_accepts() {
+    // Reserve an ephemeral port, then bind it only after the client has
+    // started retrying (simulates a client started before `serve` listens).
+    let probe = TcpListener::bind("127.0.0.1:0").expect("probe bind");
+    let addr = probe.local_addr().expect("addr").to_string();
+    drop(probe);
+    let addr2 = addr.clone();
+    let srv = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        let listener = TcpListener::bind(&addr2).expect("rebind");
+        let (_s, _) = listener.accept().expect("accept");
+    });
+    let link = Link::connect(&addr, 1, 40000, 50).expect("connect retries until listener up");
+    assert_eq!(link.sent(), 0);
+    srv.join().expect("join");
+}
+
+#[test]
 fn server_close_is_error() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();

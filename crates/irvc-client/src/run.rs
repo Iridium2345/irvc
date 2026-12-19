@@ -164,17 +164,19 @@ fn playback_loop(q: &Queue, opts: &ClientOpts, dev_block: usize) -> Result<Playe
 }
 
 /// Capture loop: read device blocks, accumulate one model block, resample
-/// and send it (the link paces sends on the wall clock).
+/// and send it (the link paces sends on the wall clock). Returns the max send
+/// lag and the peak absolute input level seen (before `client_input_gain`).
 fn send_loop(
     source: &mut Source,
     link: &mut Link,
     opts: &ClientOpts,
     plan: BlockPlan,
-) -> Result<f64> {
+) -> Result<(f64, f32)> {
     let start = Instant::now();
     let deadline = opts.duration_ms.map(|ms| start + Duration::from_millis(ms));
     let mut buf: Vec<f32> = Vec::with_capacity(plan.dev_per_model_block() * 2);
     let mut max_lag = 0.0f64;
+    let mut peak = 0.0f32;
     loop {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
@@ -183,16 +185,23 @@ fn send_loop(
             break;
         }
         let blk = source.read(plan.dev_block())?;
+        for &v in &blk {
+            peak = peak.max(v.abs());
+        }
         buf.extend_from_slice(&blk);
         if buf.len() >= plan.dev_per_model_block() {
-            let take: Vec<f32> = buf.drain(..plan.dev_per_model_block()).collect();
+            let gain = opts.input_gain;
+            let take: Vec<f32> = buf
+                .drain(..plan.dev_per_model_block())
+                .map(|v| if gain == 1.0 { v } else { v * gain })
+                .collect();
             let model = to_model(&take, plan.dev_rate(), plan.model_rate())?;
             link.send_block(&model)?;
             max_lag = max_lag.max(link.last_lag_ms());
         }
     }
     link.finish()?;
-    Ok(max_lag)
+    Ok((max_lag, peak))
 }
 
 /// Run one client session from capture to playback; the connection stays
@@ -214,7 +223,15 @@ pub fn run(opts: &ClientOpts) -> Result<ClientStats> {
     let workers = Workers::spawn(link.try_clone()?, plan, opts);
     let sent = send_loop(&mut source, &mut link, opts, plan);
     drop(source);
-    let (frames_recv, played, max_lag) = workers.finish(sent)?;
+    let peak = sent.as_ref().map(|&(_, p)| p).unwrap_or(0.0);
+    let (frames_recv, played, max_lag) = workers.finish(sent.map(|(lag, _)| lag))?;
+    if peak > 0.0 && peak * opts.input_gain < 0.01 {
+        eprintln!(
+            "warning: input peak {:.4} is very low (after gain {:.4}); raise client_input_gain or the microphone level",
+            peak,
+            peak * opts.input_gain
+        );
+    }
     if let Some(path) = &opts.output_wav {
         wav::write_wav_f32(path, opts.dev_rate, &played.wav)?;
     }

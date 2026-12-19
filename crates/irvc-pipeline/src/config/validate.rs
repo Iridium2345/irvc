@@ -47,6 +47,12 @@ pub(super) fn validate_extra(p: &Params) -> Result<()> {
     if p.client_dev_block_ms == 0 {
         return Err(Error::params("client_dev_block_ms must be > 0"));
     }
+    if !(p.client_input_gain > 0.0 && p.client_input_gain.is_finite()) {
+        return Err(Error::params(format!(
+            "client_input_gain {} must be > 0 and finite",
+            p.client_input_gain
+        )));
+    }
     Ok(())
 }
 
@@ -149,12 +155,12 @@ fn validate_rt_front(p: &Params) -> Result<()> {
 }
 
 fn validate_rt_vad(p: &Params) -> Result<()> {
-    if !(p.rt_vad_threshold_low > 0.0
+    if !(p.rt_vad_threshold_low > 1.0
         && p.rt_vad_threshold_low < p.rt_vad_threshold_high
         && p.rt_vad_threshold_high.is_finite())
     {
         return Err(Error::params(format!(
-            "rt_vad thresholds invalid: low {} high {}",
+            "rt_vad thresholds invalid: low {} high {} (multiples of the noise floor, low > 1)",
             p.rt_vad_threshold_low, p.rt_vad_threshold_high
         )));
     }

@@ -30,6 +30,9 @@ fn defaults_match_spec() {
     assert_eq!(p.export_format, ExportFormat::Wav);
     assert_eq!(p.sid, 0);
     assert!(p.rt_vad, "VAD gating defaults on");
+    assert!((p.rt_vad_threshold_low - 2.0).abs() < 1e-6);
+    assert!((p.rt_vad_threshold_high - 4.0).abs() < 1e-6);
+    assert!((p.client_input_gain - 1.0).abs() < 1e-6);
     p.validate_config().expect("defaults are valid");
 }
 

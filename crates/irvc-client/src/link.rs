@@ -5,6 +5,10 @@ use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
+/// How long `Link::connect` keeps retrying while the server warms up.
+const CONNECT_WAIT_MS: u64 = 10_000;
+const CONNECT_RETRY_MS: u64 = 100;
+
 use irvc_core::{Error, Result};
 use irvc_pipeline::realtime::frame;
 
@@ -20,10 +24,23 @@ pub struct Link {
 }
 
 impl Link {
-    /// Connect to `addr` and enable `TCP_NODELAY`.
+    /// Connect to `addr`, retrying until the server accepts (bounded wait so
+    /// a client started before `serve` finishes warming up still connects),
+    /// and enable `TCP_NODELAY`.
     pub fn connect(addr: &str, stream_id: u32, sample_rate: u32, block_ms: u32) -> Result<Self> {
-        let stream =
-            TcpStream::connect(addr).map_err(|e| Error::io(format!("connect {addr}: {e}")))?;
+        let deadline = Instant::now() + Duration::from_millis(CONNECT_WAIT_MS);
+        let stream = loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(CONNECT_RETRY_MS));
+                    if Instant::now() >= deadline {
+                        return Err(Error::io(format!("connect {addr}: {e}")));
+                    }
+                }
+                Err(e) => return Err(Error::io(format!("connect {addr}: {e}"))),
+            }
+        };
         stream
             .set_nodelay(true)
             .map_err(|e| Error::io(format!("set_nodelay: {e}")))?;

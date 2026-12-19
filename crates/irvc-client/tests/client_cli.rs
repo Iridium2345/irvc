@@ -35,6 +35,7 @@ fn defaults_come_from_params() {
     assert!(o.output_wav.is_none());
     assert!(o.duration_ms.is_none());
     assert_eq!(o.stream_id, 1);
+    assert!((o.input_gain - 1.0).abs() < 1e-6);
 }
 
 #[test]
@@ -49,7 +50,8 @@ client_dev_block_ms = 10\n\
 client_input_wav = \"/tmp/in.wav\"\n\
 client_output_wav = \"/tmp/out.wav\"\n\
 client_duration_ms = 5000\n\
-client_stream_id = 7\n";
+client_stream_id = 7\n\
+client_input_gain = 3.5\n";
     let p = Params::from_toml(text).expect("parse");
     p.validate_config().expect("valid");
     let o = ClientOpts::from_params(&p).expect("map");
@@ -64,6 +66,7 @@ client_stream_id = 7\n";
     assert_eq!(o.output_wav.unwrap().to_str(), Some("/tmp/out.wav"));
     assert_eq!(o.duration_ms, Some(5000));
     assert_eq!(o.stream_id, 7);
+    assert!((o.input_gain - 3.5).abs() < 1e-6);
 }
 
 #[test]
@@ -120,6 +123,10 @@ fn cli_rejects_old_flags_and_bad_config() {
     assert!(matches!(err, irvc_core::Error::Params(_)), "{err:?}");
     let _ = std::fs::remove_file(&path);
     let path = tmp_config("cli_zero_rate.toml", "client_dev_rate = 0\n");
+    let err = parse(&["--config", path.to_str().unwrap()]).unwrap_err();
+    assert!(matches!(err, irvc_core::Error::Params(_)), "{err:?}");
+    let _ = std::fs::remove_file(&path);
+    let path = tmp_config("cli_zero_gain.toml", "client_input_gain = 0\n");
     let err = parse(&["--config", path.to_str().unwrap()]).unwrap_err();
     assert!(matches!(err, irvc_core::Error::Params(_)), "{err:?}");
     let _ = std::fs::remove_file(&path);

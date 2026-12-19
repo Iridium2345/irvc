@@ -270,7 +270,7 @@ TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_stre
 5. **堆积门禁**：每次处理前算 `backlog_ms`，若 `> rt_backlog_limit_ms` 直接 `panic!("realtime backlog ...")`。`Stats` 记录 `hops`、`latencies_ms`、`max_backlog_ms`、`hop_wall_ms`。
 6. **会话状态**（`realtime/state.rs`）：`Session { rng: NumpyRng, fx: StreamFx, gain: GainEma, hop: HopCtrl, hop_index, front: FrontRows, front_builds }`。`window_hop` 用会话 `rng.randn_f32(192*t_len)` 连续抽样（不再每个 hop 新建 RNG）；`serve` 预热使用独立临时 `Session`，不推进正式会话 RNG/前端状态。
 7. **流式后处理**（`realtime/stream_fx.rs`）：每子效果独立状态：`ReverbState`（8 comb/4 allpass 缓冲区+写指针+store）、`DelayState`（延迟线+写指针+反馈）、`LimiterState`/`CompressorState`（包络 `env`）、`gain` 无状态；`StreamFx::process(chunk, sr)` 按 `reverb→limiter→gain→compressor→delay` 顺序；分块处理等价整段 `post_fx::apply`。
-8. **VAD**（`realtime/vad.rs`）：按输入块算能量（RMS）与零交叉率；双阈值滞回：`energy ≥ high` → 语音；`energy ≤ low` → 静音；中间保持；状态跨块。静音时跳推理、直接输出零块（仍推窗/推进）。`rt_vad=false` 默认关。
+8. **VAD**（`realtime/vad.rs`）：按输入 50 ms 块算能量（RMS）与零交叉率；噪声底 = 最近 10 s 非静音块（RMS > 1e-5）的最小 RMS（不含当前块），门限为噪声底的倍数：`ratio ≥ high` → 块语音；`ratio ≤ low` → 块静音；中间保持（块级滞回）；零交叉率 > 0.5 恒判非语音。门控状态：最近 1.2 s 内语音块占比 ≥ 0.25 开门、< 0.10 关门，窗口未满按 `vote_blocks` 固定分母计。静音时跳推理、直接输出零块（仍推窗/推进）。`rt_vad=true` 默认开。
 9. **动态步长**（`rt_min_hop_ms`/`rt_max_hop_ms` 均 >0 时启用）：`HopCtrl` 维护 EMA 的每跳墙钟 `t_hop`；每 `hop` 后：`t_hop > 0.8*H` → `H` 向 `max` 步进；`t_hop < 0.4*H` 且 `H > min` → `H` 向 `min` 步进；否则保持。默认固定 `rt_hop_ms`。
 10. **TCP 服务**（`realtime/net.rs`）：`serve(listener, engine, opts, timing) -> Result<Stats>`；读帧校验 seq 连续、流 id 一致、采样率=模型采样率（不等显式报错）；调 `engine.push_block`；把输出按 `rt_block_ms` 块长发帧（回推 seq 从 0 递增，流 id 回显）；`--duration-ms` 计时/对端关闭/零长帧结束；结束后发完剩余块。
 11. **mock 对端**（`realtime/mock.rs`）：`run_client(addr, duration, sr, block_ms, ...)` 生成合成语音（扫频正弦/调制），按实时速度推送、并发读回，记录往返；用于测试与压测。

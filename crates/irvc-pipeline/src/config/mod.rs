@@ -66,6 +66,7 @@ pub struct Params {
     pub client_output_wav: String,
     pub client_duration_ms: u64,
     pub client_stream_id: u32,
+    pub client_input_gain: f32,
 }
 
 impl Default for Params {
@@ -103,8 +104,8 @@ impl Default for Params {
             rt_min_hop_ms: 0,
             rt_max_hop_ms: 0,
             rt_vad: true,
-            rt_vad_threshold_low: 0.01,
-            rt_vad_threshold_high: 0.03,
+            rt_vad_threshold_low: 2.0,
+            rt_vad_threshold_high: 4.0,
             rt_backlog_limit_ms: 3000.0,
             rt_listen: "127.0.0.1:17600".to_string(),
             client_server: "127.0.0.1:17600".to_string(),
@@ -116,6 +117,7 @@ impl Default for Params {
             client_output_wav: String::new(),
             client_duration_ms: 0,
             client_stream_id: 1,
+            client_input_gain: 1.0,
         }
     }
 }

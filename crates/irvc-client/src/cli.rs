@@ -20,6 +20,7 @@ pub struct ClientOpts {
     pub output_wav: Option<PathBuf>,
     pub duration_ms: Option<u64>,
     pub stream_id: u32,
+    pub input_gain: f32,
 }
 
 impl Default for ClientOpts {
@@ -59,6 +60,7 @@ impl ClientOpts {
             output_wav: path(&p.client_output_wav),
             duration_ms: (p.client_duration_ms > 0).then_some(p.client_duration_ms),
             stream_id: p.client_stream_id,
+            input_gain: p.client_input_gain,
         };
         validate(&o)?;
         Ok(o)
@@ -75,6 +77,12 @@ fn validate(o: &ClientOpts) -> Result<()> {
         if v == 0 {
             return Err(Error::params(format!("{name} must be > 0")));
         }
+    }
+    if !(o.input_gain > 0.0 && o.input_gain.is_finite()) {
+        return Err(Error::params(format!(
+            "client_input_gain {} must be > 0 and finite",
+            o.input_gain
+        )));
     }
     Ok(())
 }

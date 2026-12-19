@@ -15,6 +15,7 @@ fn client_keys_have_defaults_and_parse() {
     assert_eq!(p.client_output_wav, "");
     assert_eq!(p.client_duration_ms, 0);
     assert_eq!(p.client_stream_id, 1);
+    assert!((p.client_input_gain - 1.0).abs() < 1e-6);
     p.validate_config().expect("client defaults are valid");
     let text = "client_server = \"10.0.0.2:17600\"\n\
 client_capture = \"alsa_input.usb\"\n\
@@ -24,7 +25,8 @@ client_dev_block_ms = 10\n\
 client_input_wav = \"/tmp/in.wav\"\n\
 client_output_wav = \"/tmp/out.wav\"\n\
 client_duration_ms = 5000\n\
-client_stream_id = 7\n";
+client_stream_id = 7\n\
+client_input_gain = 4.5\n";
     let q = Params::from_toml(text).expect("client keys parse");
     assert_eq!(q.client_server, "10.0.0.2:17600");
     assert_eq!(q.client_capture, "alsa_input.usb");
@@ -35,6 +37,7 @@ client_stream_id = 7\n";
     assert_eq!(q.client_output_wav, "/tmp/out.wav");
     assert_eq!(q.client_duration_ms, 5000);
     assert_eq!(q.client_stream_id, 7);
+    assert!((q.client_input_gain - 4.5).abs() < 1e-6);
     q.validate_config().expect("parsed client config is valid");
 }
 

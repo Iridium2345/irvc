@@ -75,6 +75,7 @@ fn set_client(p: &mut Params, key: &str, v: toml::Value) -> Result<()> {
         "client_output_wav" => p.client_output_wav = v.into_string(key)?,
         "client_duration_ms" => p.client_duration_ms = int_u64(v, key)?,
         "client_stream_id" => p.client_stream_id = int_u32(v, key)?,
+        "client_input_gain" => p.client_input_gain = v.into_f32(key)?,
         other => return Err(Error::params(format!("unknown config key `{other}`"))),
     }
     Ok(())

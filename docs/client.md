@@ -56,10 +56,15 @@ irvc-v2-client --config irvc-v2.toml
 | `client_output_wav` | `""` | 非空 = 把回推音频写成 WAV 而不是播放 |
 | `client_duration_ms` | `0` | 采集时长（毫秒）；0 = 持续运行直到出错或 Ctrl-C |
 | `client_stream_id` | `1` | 帧头流 id（单连接固定 1） |
+| `client_input_gain` | `1.0` | 采集样本在发送前的线性增益（>0）；麦克风电平很低时调大（如 `10.0`）并看客户端结束时的低电平提示 |
+
+客户端启动时若服务端尚未监听，会在 10 秒内每 100 ms 重试连接（先开客户端后开服务端同样可以连上），超时后报 `error: io: connect ...`。
+
+`serve` 默认常驻：一个客户端断开后回到 `waiting for client on <addr>` 等待下一个连接，每条连接使用全新的会话状态；`serve --once` 则处理一条连接后退出。
 
 模型采样率与发送块长复用同一份配置的 `sample_rate` 与 `rt_block_ms`（保证与 `serve` 一致，无需重复填写）。
 
-成功结束打印一行：`ok: frames_sent=<n> frames_recv=<n> out_samples=<n> max_send_lag_ms=<f>`。
+成功结束打印一行：`ok: frames_sent=<n> frames_recv=<n> out_samples=<n> max_send_lag_ms=<f>`；采集峰值过低时会额外在 stderr 提示调大 `client_input_gain` 或麦克风音量。
 错误（连不上服务端、服务端中途断开、Pulse 打开/读写失败、配置未知键/越界值、未知命令行参数）打印 `error: ...` 并退出码 1。
 
 ## 延迟与注意

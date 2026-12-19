@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use irvc_core::{Error, Result};
 use irvc_cpu::CpuBackend;
 use irvc_pipeline::config::Params;
-use irvc_pipeline::pipeline::OfflinePipeline;
+use irvc_pipeline::pipeline::{OfflinePipeline, StageBackends};
 use irvc_pipeline::realtime::engine::{EngineConfig, StreamEngine};
 use irvc_pipeline::realtime::mock::{MockOpts, run_client};
 use irvc_pipeline::realtime::net::{ServeOpts, serve};
@@ -107,67 +107,87 @@ fn load(args: &ServeArgs) -> Result<(Params, OfflinePipeline, EngineConfig, Stri
     Ok((params, pipe, cfg, listen, choice))
 }
 
-/// Bind the listener and run the server loop, optionally with a built-in mock
-/// client driving it.
-fn serve_loop(
-    listener: &TcpListener,
-    engine: &mut StreamEngine<impl FnMut(&[f32]) -> Result<Vec<f32>>>,
-    cfg: &EngineConfig,
-    fx: &mut StreamFx,
-    args: &ServeArgs,
-) -> Result<i32> {
-    if let Some(ms) = args.mock_ms {
-        let opts = MockOpts {
-            addr: listener
-                .local_addr()
-                .map_err(|e| Error::io(format!("addr: {e}")))?
-                .to_string(),
-            duration_ms: ms,
-            sample_rate: cfg.sample_rate,
-            block_ms: cfg.block_ms,
-            stream_id: 1,
-        };
-        let h = std::thread::spawn(move || run_client(&opts));
-        let st = serve(
-            listener,
-            engine,
-            cfg,
-            &ServeOpts {
-                duration_ms: Some(ms.saturating_add(10_000)),
-            },
-            &mut |chunk| fx.process(chunk),
-        )?;
-        let m = h
-            .join()
-            .map_err(|_| Error::inference("mock client thread panicked"))??;
-        println!(
-            "ok: frames={} p95_latency_ms={:.1} max_backlog_ms={:.1} recv_frames={} sent={}",
-            st.frames_out, st.p95_latency_ms, st.max_backlog_ms, m.frames_recv, m.frames_sent
-        );
-        return Ok(0);
-    }
-    serve_clients(listener, engine, cfg, fx, args)
+/// Shared server context for one `serve` run.
+struct ServeCtx<'a> {
+    listener: &'a TcpListener,
+    pipe: &'a OfflinePipeline,
+    backends: &'a StageBackends<'a>,
+    cfg: EngineConfig,
+    params: &'a Params,
 }
 
-fn serve_clients(
-    listener: &TcpListener,
-    engine: &mut StreamEngine<impl FnMut(&[f32]) -> Result<Vec<f32>>>,
-    cfg: &EngineConfig,
-    fx: &mut StreamFx,
-    args: &ServeArgs,
-) -> Result<i32> {
+/// One built server stack for a single client connection: fresh session
+/// state (RNG, formant EMA, denoise floor, gain, hop, post effects) so a
+/// later client never inherits the previous one.
+fn build_engine<'a>(
+    pipe: &'a OfflinePipeline,
+    backends: &'a StageBackends<'a>,
+    cfg: EngineConfig,
+    session: &'a mut Session,
+) -> StreamEngine<impl FnMut(&[f32]) -> Result<Vec<f32>> + 'a> {
+    StreamEngine::new(cfg, |w: &[f32]| pipe.window_hop(w, backends, session))
+}
+
+fn serve_mock(ctx: &ServeCtx<'_>, ms: u64) -> Result<i32> {
+    let opts = MockOpts {
+        addr: ctx
+            .listener
+            .local_addr()
+            .map_err(|e| Error::io(format!("addr: {e}")))?
+            .to_string(),
+        duration_ms: ms,
+        sample_rate: ctx.cfg.sample_rate,
+        block_ms: ctx.cfg.block_ms,
+        stream_id: 1,
+    };
+    let h = std::thread::spawn(move || run_client(&opts));
+    let mut session = Session::new(ctx.params)?;
+    let mut fx = StreamFx::new(&ctx.params.post, ctx.params.sample_rate);
+    let mut engine = build_engine(ctx.pipe, ctx.backends, ctx.cfg, &mut session);
+    let st = serve(
+        ctx.listener,
+        &mut engine,
+        &ctx.cfg,
+        &ServeOpts {
+            duration_ms: Some(ms.saturating_add(10_000)),
+        },
+        &mut |chunk| fx.process(chunk),
+    )?;
+    let m = h
+        .join()
+        .map_err(|_| Error::inference("mock client thread panicked"))??;
+    println!(
+        "ok: frames={} p95_latency_ms={:.1} max_backlog_ms={:.1} recv_frames={} sent={}",
+        st.frames_out, st.p95_latency_ms, st.max_backlog_ms, m.frames_recv, m.frames_sent
+    );
+    Ok(0)
+}
+
+fn serve_clients(ctx: &ServeCtx<'_>, args: &ServeArgs) -> Result<i32> {
+    let addr = ctx
+        .listener
+        .local_addr()
+        .map_err(|e| Error::io(format!("addr: {e}")))?;
     let mut total = 0u64;
     let (mut p95, mut backlog) = (0.0f64, 0.0f64);
     loop {
+        println!("waiting for client on {addr}");
+        let mut session = Session::new(ctx.params)?;
+        let mut fx = StreamFx::new(&ctx.params.post, ctx.params.sample_rate);
+        let mut engine = build_engine(ctx.pipe, ctx.backends, ctx.cfg, &mut session);
         let st = serve(
-            listener,
-            engine,
-            cfg,
+            ctx.listener,
+            &mut engine,
+            &ctx.cfg,
             &ServeOpts {
                 duration_ms: args.duration_ms,
             },
             &mut |chunk| fx.process(chunk),
         )?;
+        println!(
+            "client disconnected: frames_in={} frames_out={} p95_latency_ms={:.1} max_backlog_ms={:.1}",
+            st.frames_in, st.frames_out, st.p95_latency_ms, st.max_backlog_ms
+        );
         total += st.frames_out;
         p95 = p95.max(st.p95_latency_ms);
         backlog = backlog.max(st.max_backlog_ms);
@@ -189,10 +209,6 @@ pub(crate) fn run_serve(args: &[String]) -> Result<i32> {
     let mut warm_session = Session::new(&params)?;
     let warm = vec![0.0f32; cfg.span_samples()];
     let _ = pipe.window_hop(&warm, &backends, &mut warm_session)?;
-    let mut session = Session::new(&params)?;
-    let mut fx = StreamFx::new(&params.post, params.sample_rate);
-    let mut engine =
-        StreamEngine::new(cfg, |w: &[f32]| pipe.window_hop(w, &backends, &mut session));
     let listener =
         TcpListener::bind(&listen).map_err(|e| Error::io(format!("bind {listen}: {e}")))?;
     let local = listener
@@ -205,5 +221,15 @@ pub(crate) fn run_serve(args: &[String]) -> Result<i32> {
         cfg.window_ms,
         cfg.hop_ms
     );
-    serve_loop(&listener, &mut engine, &cfg, &mut fx, &a)
+    let ctx = ServeCtx {
+        listener: &listener,
+        pipe: &pipe,
+        backends: &backends,
+        cfg,
+        params: &params,
+    };
+    if let Some(ms) = a.mock_ms {
+        return serve_mock(&ctx, ms);
+    }
+    serve_clients(&ctx, &a)
 }
