@@ -76,6 +76,18 @@
   - 默认实时配置：1200 ms 窗 / 400 ms 步 / 右侧上下文 50 ms / 前端附加 200 ms；其它窗步配置可由 `rt_*` 调整（实测 500/250 右 50 前端附加 0：`env_r=0.8883`、`f0_r=0.6136`；300/100 右 100：`env_r=0.8718`、`f0_r=0.5704`）。
   - **前端增量复用**（`rt_front_ctx_ms`，默认 0 = 整窗重算，与 `rt_front_pad_ms > 0` 互斥）：>0 时每跳仅对窗口尾部 `rt_front_ctx_ms + rt_hop_ms` span 跑 ContentVec/RMVPE，尾部 hop 帧滚动追加进窗口帧缓冲；实测收益 ~1–4%（前端成本由每节点固定开销主导）且包络相关从 0.8718 降到 0.8327（300/100 口径），故默认关闭、可选开启。
 
+### 实时客户端与虚拟声卡（2026-12-19 提案，已拍板）
+
+- **范围**：采集麦克风 → TCP 帧流送 `irvc-v2 serve` → 回推音频播放到虚拟声卡设备（其他应用把它当麦克风）；Linux 先行（本机验证），Windows 随后移植；不做音频设备枚举 UI，不做多连接，不做 UDP。
+- **传输**：TCP，复用服务端 22 字节帧协议（`irvc_pipeline::realtime::frame`）；`TCP_NODELAY`；客户端按 `rt_block_ms`（默认 50 ms）墙钟节拍推块，不一次灌整段（否则触发服务端 3 s 堆积门禁 panic）；收帧与发送并发线程；服务端断开/帧错误显式返回错误退出非零。
+- **客户端重采样**：采集设备采样率（默认 48000）→ 模型 `sample_rate`（40000）在客户端做（`irvc_pipeline::resample::resample`，按块完成，保留相位表）；回推音频由模型采样率 → 播放设备采样率同样在客户端完成；帧头 sample_rate 恒为模型采样率（与服务端校验一致）。
+- **音频 I/O 后端（Linux）**：PulseAudio/PipeWire 协议（`libpulse-simple` FFI）默认：采集 `pa_simple_read` 读 `pa_stream_peek/read` 风格——采集 `pa_simple_read(pa_simple, buf, bytes, &err)` 读 s16le 单声道 48k → f32；播放 `pa_simple_write` 写回；`--capture <source>`、`--playback <sink>` 默认 `@DEFAULT_SOURCE@` / `@DEFAULT_SINK@`。无音频设备的环境支持文件模式 `--input-wav <wav> --output-wav <wav>`（同节拍、同换算，用于无桌面验证与 CI）。
+- **虚拟声卡（现成，不自研驱动）**：Linux 用 PipeWire/PulseAudio `module-null-sink`（`pactl load-module module-null-sink sink_name=irvc_vout`）：客户端 `--playback irvc_vout`，其他应用选择该 sink 的 monitor `irvc_vout.monitor` 作为麦克风；文档给出命令与 `pactl` 校验。Windows 侧计划用 VB-CABLE（`CABLE Input` 播放 / `CABLE Output` 作麦克风），本轮不做。
+- **延迟**：客户端只加采集块（默认 10–20 ms）+ 发送节拍对齐（≤ 一个块）+ 播放缓冲（默认 3 × 20 ms 设备块）；报告端到端（采集时间戳 → 播放写出的样本）P95 与丢块计数；不设服务端之外的新延迟门禁。
+- **CLI**：`irvc-v2-client [--server 127.0.0.1:17600] [--capture <src>] [--playback <sink>] [--sample-rate 40000] [--block-ms 50] [--dev-rate 48000] [--dev-block-ms 20] [--input-wav <in>] [--output-wav <out>] [--duration-ms <n>] [--stream-id 1]`；成功结束打印 `ok: frames_sent=<n> frames_recv=<n> out_samples=<n>`。
+- **库接口**：新 crate `irvc-client`（bin `irvc-v2-client`）：`link`（TCP 收发与节拍）、`audio`（Linux Pulse 采集/播放 + WAV 文件后端）、`cli`（参数解析）。不依赖 `irvc-pipeline` 推理部分，只依赖 `irvc-pipeline::realtime::frame`、`resample` 与 `irvc-core`（实际通过 path 依赖 `irvc-pipeline`，接受它的编译依赖）。
+- **不变量**：客户端不修改服务端协议与 `serve`；错误通过返回值传到 `main` 并退出非零；发送块长与 `--block-ms` 一致；WAV 文件模式端到端与真实设备路径共用同一 link 与重采样代码。
+
 ### 性能与质量
 - 质量门禁（参考输入 `fixtures/golden/test_input.wav`，参数 `irvc-v2.toml`）：输出 WAV 相对 `fixtures/golden/linxi_onnx_test.wav` 满足 `max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`pearson_r ≥ 0.98`。`cpu`、`hybrid`、`vulkan` 后端组合都必须通过。
 - 阶段一致性：`feats_raw`、`feats`、`out_pre_rms` 相对 golden 满足 B1 阈值（`max_abs_diff < 0.05`、`SNR ≥ 20 dB`、`r ≥ 0.98`）；`pitchf` 以 Hz 为单位相对误差 ≤ 0.1%；`pitch` 整数帧不允许不一致。

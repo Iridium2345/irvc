@@ -1,0 +1,17 @@
+[package]
+name = "irvc-client"
+version.workspace = true
+edition.workspace = true
+description = "Iridium RVC v2 realtime TCP client for Linux (PulseAudio) and WAV mode"
+
+[lib]
+name = "irvc_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "irvc-v2-client"
+path = "src/main.rs"
+
+[dependencies]
+irvc-core = { workspace = true }
+irvc-pipeline = { workspace = true }

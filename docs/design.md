@@ -360,6 +360,52 @@ TOML 新键默认值：`highpass=true`、`f0_autotune=false`、`f0_autotune_stre
 
 - 离线管线前后端数值语义（新参数默认关，除默认 pitch/index_rate/protect 外无行为变化）；`f0_method` 仍只支持 rmvpe（不接 Crepe 模型）；实时引擎核心调度不变；golden 阈值 B1 不变。
 
+### 实时客户端与虚拟声卡（2026-12-19）
+
+#### 流程
+
+1. **参数**：`--server`（默认 `127.0.0.1:17600`）、`--capture`（Pulse source，默认 `@DEFAULT_SOURCE@`）、`--playback`（Pulse sink，默认 `@DEFAULT_SINK@`）、`--sample-rate`（模型采样率，默认 40000）、`--block-ms`（发送块长，默认 50）、`--dev-rate`（设备采样率，默认 48000）、`--dev-block-ms`（设备块长，默认 20）、`--input-wav <in>` / `--output-wav <out>`（文件模式）、`--duration-ms`、`--stream-id`（默认 1）。
+2. **采集**：Pulse 后端 `pa_simple_new`（PLAYBACK=0 即 RECORD 方向，s16le，1ch，`dev_rate`）→ `pa_simple_read` 读 `dev_block` 个样本 → f32；累加进缓冲，凑满 `block_ms`（模型采样率下 `block = sr * block_ms/1000`）块并通过 `resample(dev_rate → sample_rate)` 转成模型采样率样本（先按块重采样整个缓存）。
+   - WAV 文件后端：`read_wav` 读入（任意采样率），按 `dev_rate` 重采样到 `dev_rate` 后用同一路径送入 link（用于无设备验证）。
+3. **发送节拍**：`Link::send_block` 对第 k 块用墙钟 `start + k*block_ms` 睡眠对齐后 `frame::write_frame(stream_id, seq, sample_rate, block)`；`write_frame` 走 `TCP_NODELAY` 的 `TcpStream`；EOF 时发零长终止帧。
+4. **接收**：独立线程 `frame::read_frame` 循环，收到一帧（模型采样率）→ `resample(sample_rate → dev_rate)` → 写入播放环形缓冲（VecDeque，上限 8 块）；错误回传主线程。
+5. **播放**：Pulse 后端 `pa_simple_write` 从环形缓冲取 `dev_block` 个样本写设备（缓冲空时补零，保持采样率时钟）；`--output-wav` 则把 f32 串起来写 WAV（用于验证）。
+6. **统计**：`ClientStats { frames_sent, frames_recv, out_samples, max_send_lag_ms }`；结束打印 `ok: ...`。
+7. **虚拟声卡**：文档（`docs/client.md`）给出 Linux：`pactl load-module module-null-sink sink_name=irvc_vout sink_properties=device.description=irvc_vout`，客户端 `--playback irvc_vout`，应用选 `irvc_vout.monitor` 作麦克风；Windows 计划 VB-CABLE（本轮不做）。
+
+#### 模块与内部数据
+
+| 路径 | 内容 |
+|---|---|
+| `crates/irvc-client/src/main.rs` | CLI 入口、参数解析、错误退出码 |
+| `crates/irvc-client/src/cli.rs` | `ClientOpts` 与 `parse_args` |
+| `crates/irvc-client/src/link.rs` | `Link`（TcpStream、`TCP_NODELAY`、`send_block` 节拍、接收线程 `recv_loop`） |
+| `crates/irvc-client/src/audio.rs` | `PulseIn`/`PulseOut`（`libpulse-simple` extern FFI），`wav_in`/`wav_out` |
+| `crates/irvc-client/src/run.rs` | 主循环（采集/重采样/发送/接收/播放/统计） |
+| `crates/irvc-client/Cargo.toml` | 依赖 `irvc-core`、`irvc-pipeline`（use `realtime::frame`、`resample`、`wav`） |
+| `docs/client.md` | 使用说明、虚拟声卡步骤、Windows 移植注记 |
+
+#### 批次
+
+1. 红测试：`frame` 往返、`Link::send_block` 节拍（注入假对端）、`PulseIn/Out` 参数结构、客户端重采样路径（合成正弦 48k→40k→48k 幅度保持）。
+2. 实现 `irvc-client` crate + `irvc-v2-client` bin + WAV 模式；PulseAudio FFI。
+3. 本机验证：`serve --once` + 客户端 WAV 模式端到端；PulseAudio null-sink 环回实测（采集 null-sink monitor → serve → 播放/存 WAV）并记录延迟。
+4. 文档与提交。
+
+#### 条款与红测试落点
+
+| 规格条款 | 测试 |
+|---|---|
+| CLI 参数解析与默认值 | `irvc-client/tests/client_cli.rs` |
+| 帧往返 + 节拍（不依赖设备） | `irvc-client/tests/client_link.rs` |
+| 客户端重采样 48k↔40k 保持幅度/样本数 | `irvc-client/tests/resample_path.rs` |
+| WAV 文件模式端到端（需模型，ignored） | `irvc-client/tests/wav_e2e.rs` |
+| 服务端断开显式报错 | `client_link.rs::server_close_is_error` |
+
+#### 不改动的实现
+
+- `serve` 协议与服务端循环；`realtime::frame` 格式；模型默认配置。
+
 ## 不改动的实现
 
 无（全新工作区，不迁移旧代码）。

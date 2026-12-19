@@ -9,6 +9,7 @@ members = [
     "crates/irvc-graph",
     "crates/irvc-pipeline",
     "crates/irvc-cli",
+    "crates/irvc-client",
 ]
 
 [workspace.package]

@@ -143,6 +143,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "irvc-client"
+version = "0.1.0"
+dependencies = [
+ "irvc-core",
+ "irvc-pipeline",
+]
+
+[[package]]
 name = "irvc-core"
 version = "0.1.0"
 
