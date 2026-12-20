@@ -2,6 +2,7 @@
 name = "irvc-pipeline"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
 description = "Iridium RVC v2 irvc-pipeline"
 
 [dependencies]

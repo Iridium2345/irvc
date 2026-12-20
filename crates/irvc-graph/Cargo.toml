@@ -2,6 +2,7 @@
 name = "irvc-graph"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
 description = "Iridium RVC v2 irvc-graph"
 
 [dependencies]

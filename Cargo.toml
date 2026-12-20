@@ -15,6 +15,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 irvc-core = { path = "crates/irvc-core" }

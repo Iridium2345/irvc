@@ -2,6 +2,7 @@
 name = "irvc-vulkan"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
 description = "Iridium RVC v2 Vulkan compute backend"
 build = "build.rs"
 

@@ -2,6 +2,7 @@
 name = "irvc-cli"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
 description = "Iridium RVC v2 CLI (irvc-v2)"
 
 [[bin]]
